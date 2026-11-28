@@ -32,7 +32,7 @@ import { LessonDecisions, lessonsForFiles, parseLessons, proposals, ruleText } f
 import { importItems, parseItems, type ImportBody, type ImportReport } from "../services/import.ts";
 import { isForward, loadChatConfig, moveComment, slackAdapter, ticketStage, TrackerState, transitionFor, workCards, type ChatAdapter, type TicketStage } from "../services/tracker-rules.ts";
 import { ChannelOutbox, channelMessageError, docScribeAdapter, flushChannel, type ChannelAdapter, type ChannelMessage } from "../services/channel.ts";
-import { DECISION_LABEL, DecisionStore, decisionBrief, IMPLEMENTED_KINDS, type DecisionOutput, type ImplementedKind } from "../services/decisions.ts";
+import { DECISION_LABEL, DecisionStore, decisionBrief, IMPLEMENTED_KINDS, plannedLabels, type DecisionOutput, type ImplementedKind } from "../services/decisions.ts";
 import { ACTION_KINDS, workstreamCheck, WorkstreamStore, type Workstream, type WorkstreamInput } from "../services/workstreams.ts";
 import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimits } from "../services/policy-gate.ts";
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
@@ -948,7 +948,7 @@ export function createApp(
                 // minutes, shown in the coordinator window with Hold.
                 const startsAt = planStartsAt(new Date(), planHoldMinutes());
                 for (const c of out.cards) {
-                  const r = await executor!.execute({ kind: "card.start", workstreamId: a.workstreamId, ...(a.projectId ? { projectId: a.projectId } : {}), payload: { card: { title: c.title, body: c.body, labels: [], ...(project ? { repo: project.path } : {}), ...(c.key ? { key: c.key } : {}), ...(c.files ? { files: c.files } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor } : {}), ...(c.tier ? { review: { tier: c.tier } } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
+                  const r = await executor!.execute({ kind: "card.start", workstreamId: a.workstreamId, ...(a.projectId ? { projectId: a.projectId } : {}), payload: { card: { title: c.title, body: c.body, labels: plannedLabels(c.labels), ...(project ? { repo: project.path } : {}), ...(c.key ? { key: c.key } : {}), ...(c.files ? { files: c.files } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor } : {}), ...(c.tier ? { review: { tier: c.tier } } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
                   results.push(`${c.key ?? c.title}: ${r.status}`);
                 }
                 return `planned ${out.cards.length} card(s): ${results.join("; ")}`;
@@ -975,7 +975,7 @@ export function createApp(
                 const project = a.projectId ? (await projects.list()).find((x) => x.id === a.projectId) : undefined;
                 const startsAt = planStartsAt(new Date(), planHoldMinutes());
                 for (const f of out.followUps) {
-                  const r = await executor!.execute({ kind: "card.start", ...where, payload: { card: { title: f.title, body: f.body, labels: [], ...(project ? { repo: project.path } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
+                  const r = await executor!.execute({ kind: "card.start", ...where, payload: { card: { title: f.title, body: f.body, labels: plannedLabels(undefined), ...(project ? { repo: project.path } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
                   said.push(`follow-up "${f.title}": ${r.status}`);
                 }
                 return `owner comments: ${out.answers.length} answer(s), ${out.followUps.length} follow-up(s): ${said.join("; ")}`;

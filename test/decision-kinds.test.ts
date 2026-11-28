@@ -103,6 +103,7 @@ describe("through the gate", () => {
     expect(outbox.map((r) => [r.message.kind, r.message.text])).toEqual([["answer", '"Why two tables?": One per tenant, so a tenant can be dropped alone.']]);
     const made = (await board.list()).filter((t) => t.workstreamId === ws && !t.labels.includes("decision"));
     expect(made.map((t) => t.title)).toEqual(["Rename the flag"]);
+    expect(made[0]!.labels).toEqual(["code"]);
     expect(Date.parse(made[0]!.notBefore!)).toBeGreaterThan(Date.now());
   });
 

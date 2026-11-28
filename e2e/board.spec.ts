@@ -1937,13 +1937,17 @@ test.describe("Needs you and four lanes", () => {
       for (const [where, id] of [["kanbanBody", queuedId], ["kanbanBody", doneId], ["needsYou", failedId]] as const) {
         const kt = page.locator(`#${where} .kcard[data-task-id="${id}"] .kt`);
         await expect(kt).toHaveAttribute("title", title);
-        // The lane's styles can land a frame after the card: until then
-        // line-height reads "normal" and the line count is NaN.
-        await expect.poll(() => kt.evaluate((el) => getComputedStyle(el).lineHeight)).not.toBe("normal");
-        const m = await kt.evaluate((el) => {
-          const lh = parseFloat(getComputedStyle(el).lineHeight);
-          return { clipped: el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1, lines: Math.round(el.clientHeight / lh) };
-        });
+        // The board redraws a card when its lane settles, and until its
+        // styles apply line-height reads "normal" (the line count NaN).
+        // Measure in one evaluate, again until it reads a real number,
+        // so a redraw between a check and the measure can't slip in.
+        const measure = () =>
+          kt.evaluate((el) => {
+            const lh = parseFloat(getComputedStyle(el).lineHeight);
+            return { clipped: el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1, lines: Math.round(el.clientHeight / lh) };
+          });
+        let m = await measure();
+        await expect.poll(async () => Number.isFinite((m = await measure()).lines), { message: `${where} ${id} line-height never settled` }).toBe(true);
         expect(m.clipped, `${where} ${id}`).toBe(false);
         expect(m.lines, `${where} ${id}`).toBeLessThanOrEqual(2);
       }

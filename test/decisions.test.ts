@@ -109,6 +109,8 @@ describe("through the gate", () => {
       ["A5", "Add the table", ["db/x.sql"]],
       ["A6", "Use the table", null],
     ]);
+    // Routable: with no labels the router finds no agent (no-match).
+    expect(made.map((t) => t.labels)).toEqual([["code"], ["code"]]);
   });
 
   test("triage-red: spec-question raises an owner task about the card", async () => {
@@ -125,5 +127,23 @@ describe("through the gate", () => {
     expect((await call("POST", `/workstreams/${ws}/decisions/start`, { kind: "read-minds", context: "x" })).status).toBe(400);
     expect((await call("POST", `/workstreams/${ws}/decisions/start`, { kind: "triage-red", context: "x", subjectId: "nope" })).status).toBe(400);
     expect((await call("POST", `/workstreams/${ws}/decisions/start`, { kind: "triage-red", context: " " })).status).toBe(400);
+  });
+});
+
+describe("planned cards are routable", () => {
+  test("the decider may name labels; checked, deduped; none means the default", async () => {
+    const { parseDecision, plannedLabels, PLANNED_CARD_LABELS } = await import("../src/services/decisions.ts");
+    const block = (o: object) => "```decision\n" + JSON.stringify(o) + "\n```";
+    expect(parseDecision(block({ kind: "plan-batch", cards: [{ title: "Docs", body: "b", labels: ["docs", "docs"] }] }))).toEqual({ kind: "plan-batch", cards: [{ title: "Docs", body: "b", labels: ["docs"] }] });
+    expect(parseDecision(block({ kind: "plan-batch", cards: [{ title: "x", body: "b", labels: ["Bad Label"] }] }))).toBeNull();
+    expect(plannedLabels(undefined)).toEqual(PLANNED_CARD_LABELS);
+    expect(plannedLabels([])).toEqual(["code"]);
+    expect(plannedLabels(["docs"])).toEqual(["docs"]);
+    // The default really routes: "code" is an implementer tag.
+    const { Registry } = await import("../src/core/registry.ts");
+    const { Router } = await import("../src/core/router.ts");
+    const registry = await Registry.load();
+    const r = await new Router(registry).route({ id: "p", title: "Settings: registry and store", body: "Build it.", labels: plannedLabels(undefined), status: "inbox" } as TaskCard);
+    expect(r.confident).toBe(true);
   });
 });

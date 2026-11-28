@@ -312,3 +312,14 @@ describe("re-review of a delivered PR", () => {
     expect(next!.body).toContain("The merge dropped the null check.");
   });
 });
+
+describe("the workstream follows the work", () => {
+  test("a review and a fix round stay in the card's workstream", async () => {
+    const board = new SqliteBoard();
+    const { card, reviews } = await implemented(board, undefined, { workstreamId: "ws1" });
+    expect(reviews[0]!.workstreamId).toBe("ws1");
+    await report(board, reviews[0]!, { verdict: "changes_requested", reviewFeedback: "Fix it." }, ctx());
+    const next = await board.get((await board.get(card.id))!.supersededBy!);
+    expect(next!.workstreamId).toBe("ws1");
+  });
+});
