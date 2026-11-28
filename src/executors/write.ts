@@ -49,8 +49,9 @@ export interface WriteExecutorOptions {
   onChunk?: (taskId: string, line: unknown) => void;
   /** Passed straight through to runClaude's option of the same name —
    *  see its own doc comment. Off unless the caller (src/api/server.ts,
-   *  from WISSEL_REMOTE_CONTROL) turns it on. */
-  remoteControl?: boolean;
+   *  from the `remoteControl` setting) turns it on. A function is read on
+   *  each run (docs/SDD-settings-tab.md §4.3). */
+  remoteControl?: boolean | (() => boolean);
   /** The startup sandbox preflight's verdict (probeSandbox,
    *  src/executors/sandbox.ts). Only "on" sandboxes Bash; "off" (the
    *  default, so tests and evals keep today's argv) and "unavailable"
@@ -122,7 +123,7 @@ export class WriteExecutor implements Executor {
   private runner: CommandRunner;
   private model?: string;
   private homeDir?: string;
-  private remoteControl?: boolean;
+  private remoteControl?: boolean | (() => boolean);
   private memoryPath?: string;
   private injectMemory?: boolean;
   private mcpServers?: McpServerPool;
@@ -245,7 +246,7 @@ export class WriteExecutor implements Executor {
       // .mcpAccessPreApproved's own doc comment for why this is safe.
       mcpAccessPreApproved: task.mcpAccessOverride !== undefined,
       onChunk: this.onChunk ? (line: unknown) => this.onChunk!(task.id, line) : undefined,
-      remoteControl: this.remoteControl,
+      remoteControl: typeof this.remoteControl === "function" ? this.remoteControl() : this.remoteControl,
     });
 
     const withHarness = harness ? { ...result, harnessId: harness.id } : result;
