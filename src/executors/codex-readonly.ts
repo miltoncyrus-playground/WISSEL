@@ -22,8 +22,9 @@ export interface CodexReadOnlyExecutorOptions {
   /** Passed straight through to runCodex's option of the same name —
    *  see its own doc comment. Defaults to **false**; this executor never
    *  reads `process.env` itself, so the caller (src/api/server.ts) must
-   *  thread `WISSEL_MEMORY_INJECTION` through explicitly. */
-  injectMemory?: boolean;
+   *  thread the `memoryInjection` setting through explicitly. A function
+   *  is read on each run, so a change in Settings applies to the next. */
+  injectMemory?: boolean | (() => boolean);
   /** The live MCP server registry — see ReadOnlyExecutorOptions.mcpServers's
    *  doc comment for the general contract. Note runCodex's own doc
    *  comment: a non-empty resolved grant currently fails the run loud
@@ -57,7 +58,7 @@ export class CodexReadOnlyExecutor implements Executor {
   private runner: CommandRunner;
   private model?: string;
   private memoryPath?: string;
-  private injectMemory?: boolean;
+  private injectMemory?: boolean | (() => boolean);
   private mcpServers?: McpServerPool;
   private onChunk?: (taskId: string, line: unknown) => void;
   private homeDir?: string;
@@ -85,7 +86,7 @@ export class CodexReadOnlyExecutor implements Executor {
       model: this.model ?? resolveModel(task, agent, harness),
       env: harness?.env,
       memoryPath: this.memoryPath,
-      injectMemory: this.injectMemory,
+      injectMemory: typeof this.injectMemory === "function" ? this.injectMemory() : this.injectMemory,
       mcpAccess: task.mcpAccessOverride ?? agent.mcpAccess,
       mcpServers: this.mcpServers,
       onChunk: this.onChunk ? (line: unknown) => this.onChunk!(task.id, line) : undefined,

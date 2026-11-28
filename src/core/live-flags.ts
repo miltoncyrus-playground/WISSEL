@@ -11,7 +11,7 @@
 // Nothing registers it in tests, so a helper called with no `env` falls
 // back to process.env there, as before. A helper called with an `env`
 // reads only that, which keeps their env-shaped signatures for tests.
-import type { SettingValues } from "./instance-settings.ts";
+import type { SettingKey, SettingValues } from "./instance-settings.ts";
 
 export type LiveFlagKey = "reviewGuard" | "autoMerge" | "parallelHint";
 
@@ -31,4 +31,27 @@ export function setLiveFlags(get: Getter): () => void {
 /** The flag's live value, or undefined when no getter is registered. */
 export function liveFlag(key: LiveFlagKey): boolean | undefined {
   return getter?.(key);
+}
+
+// planHoldMinutes and the host guard's thresholds and switch
+// (docs/SDD-settings-tab.md §4.3, build plan item 4) read any setting, not
+// only a boolean flag, so they get their own registration, the same shape.
+
+/** Reads any setting's effective value. */
+export type SettingsGetter = <K extends SettingKey>(key: K) => SettingValues[K];
+
+let settingsGetter: SettingsGetter | undefined;
+
+/** Registers the settings getter planHoldMinutes and the host guard read.
+ *  Returns a function that removes it again (for tests). */
+export function setLiveSettings(get: SettingsGetter): () => void {
+  settingsGetter = get;
+  return () => {
+    if (settingsGetter === get) settingsGetter = undefined;
+  };
+}
+
+/** The registered settings getter, or undefined (tests, scripts). */
+export function liveSettings(): SettingsGetter | undefined {
+  return settingsGetter;
 }

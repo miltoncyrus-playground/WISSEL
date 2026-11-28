@@ -69,6 +69,9 @@ export class InstanceSettings {
     private db: Database,
     env: Record<string, string | undefined> = process.env,
   ) {
+    // One listener per live timer and flag reader (§4.3), more than
+    // EventEmitter's default of ten before it warns.
+    this.events.setMaxListeners(0);
     this.db.run(`
       CREATE TABLE IF NOT EXISTS instance_settings (
         key TEXT PRIMARY KEY,
