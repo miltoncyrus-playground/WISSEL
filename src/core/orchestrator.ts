@@ -418,6 +418,8 @@ async function spawnReviewerTask(board: Board, implementerTask: TaskCard, result
     // (docs/SDD-coordinator.md §3.3).
     ...(implementerTask.key ? { key: implementerTask.key } : {}),
     round: roundOf(implementerTask),
+    // The review belongs to the card's workstream too.
+    ...(implementerTask.workstreamId ? { workstreamId: implementerTask.workstreamId } : {}),
     // A review stays on the account and branch of the card it reviews:
     // before this, a review card was created unpinned and could run on
     // any enabled account.
@@ -1011,6 +1013,9 @@ export function carriedCardSettings(task: TaskCard): Partial<Omit<TaskCard, "id"
     ...(task.mergeTarget ? { mergeTarget: task.mergeTarget } : {}),
     ...(task.mcpAccessOverride ? { mcpAccessOverride: task.mcpAccessOverride } : {}),
     ...(task.key ? { key: task.key } : {}),
+    // A fix round stays in the card's workstream (docs/SDD-coordinator.md
+    // §3.1): before this, every round after the first dropped out of it.
+    ...(task.workstreamId ? { workstreamId: task.workstreamId } : {}),
   };
 }
 
