@@ -20,7 +20,6 @@ import { reconcileOrphanedTasks, reconcileInterruptedReviewVerdicts, reconcileLa
 import { worktreeHasChanges, type MergeContext } from "../services/worktree.ts";
 import { validateMergeGate } from "../services/merge-gate.ts";
 import { validateProjectSettings } from "../services/project-settings.ts";
-import { InstanceSettings } from "../services/instance-settings.ts";
 import { PipelineHeldError, PipelineNotFoundError, PipelineRepoRequiredError, resumePipelineStep, runPipelineNow, type PipelineRunDeps } from "../core/pipeline-runner.ts";
 import { detectSupervisor, RestartWhenIdle } from "../services/restart-when-idle.ts";
 import { HostGuard, readHost, thresholdsFromEnv } from "../services/host-guard.ts";
@@ -416,16 +415,10 @@ export interface CreateAppOptions {
    *  DEFAULT_MERGE_HEALTH_CHECK_INTERVAL_HOURS there (matches
    *  archive-scheduler's own default). */
   mergeHealthIntervalHours?: number;
-  /** Instance settings (docs/SDD-settings-tab.md §4.3): env var at
-   *  start, then the stored value, then the default. The bootstrap
-   *  passes the one it made over the board's database; without one, a
-   *  store over the board's database that ignores the environment, so
-   *  tests never pick up the host's WISSEL_* variables. */
-  settings?: Pick<InstanceSettings, "get">;
   /** The local Kokoro text-to-speech service the "Make audio" pipeline
    *  step calls (TtsExecutor, docs/SDD-ai-news-podcast.md §3.7). Fixed
-   *  values for tests; a field left undefined is read from `settings`
-   *  (`ttsUrl`, `ttsVoice`) on each request. */
+   *  values for tests; a field left undefined is read from
+   *  `instanceSettings` (`ttsUrl`, `ttsVoice`) on each request. */
   tts?: { url?: string; voice?: string };
   /** Where a run's MP3 is written and served from (`WISSEL_AUDIO_DIR`).
    *  Defaults to `~/.wissel/audio`; tests point it at a temp dir. */
@@ -522,7 +515,9 @@ export function createApp(
   const audioDir = opts.audioDir ?? defaultAudioDir();
   // Audio and voice read Settings on each request (docs/SDD-settings-tab.md
   // §2.1, §4.3): a changed URL, voice or model is used next time, no restart.
-  const instanceSettings = opts.settings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db, {}) : undefined);
+  // Instance settings (docs/SDD-settings-tab.md), shared with the
+  // /settings routes below.
+  const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
   const ttsUrl = () => opts.tts?.url ?? instanceSettings?.get("ttsUrl");
   const ttsVoice = () => opts.tts?.voice ?? instanceSettings?.get("ttsVoice");
   const ttsExecutor = () => new TtsExecutor({ baseUrl: ttsUrl, voice: ttsVoice, audioDir });
@@ -547,10 +542,8 @@ export function createApp(
   // through for that route (docs/SDD-identity-and-permissions.md §4.3).
   // Approvals bound to content (identity card 9): arming a PR first.
   const approvals = board instanceof SqliteBoard ? new ApprovalStore(board.db) : undefined;
-  // Instance settings (docs/SDD-settings-tab.md), and the start-up-only
-  // variables as they were at start (§2.2): a secret says only whether
-  // it is set.
-  const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
+  // The start-up-only variables as they were at start (§2.2): a secret
+  // says only whether it is set.
   const startupEnv = opts.startupEnv ?? process.env;
   const startupOnly = STARTUP_ONLY.map((s) => {
     const text = startupEnv[s.env];
@@ -3445,7 +3438,7 @@ if (import.meta.main) {
       modelsCachePath,
       mergeHealthEnabled,
       mergeHealthIntervalHours,
-      settings: instanceSettings,
+      instanceSettings,
       audioDir,
       schedulesEnabled: true,
       ...scripted,

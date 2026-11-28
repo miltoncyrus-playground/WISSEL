@@ -157,7 +157,7 @@ describe("through the server", () => {
     const board = new SqliteBoard();
     const settings = new InstanceSettings(board.db, {});
     settings.set("sttUrl", speachesA.url, "owner");
-    const app = createApp(board, await Registry.load(), undefined, { settings, audioDir: join(home, "app-audio"), conciergeHomeDir: home });
+    const app = createApp(board, await Registry.load(), undefined, { instanceSettings: settings, audioDir: join(home, "app-audio"), conciergeHomeDir: home });
     const post = () => {
       const form = new FormData();
       form.append("file", new File([new Uint8Array(256)], "note.webm", { type: "audio/webm" }));
