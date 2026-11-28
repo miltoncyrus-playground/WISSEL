@@ -68,7 +68,7 @@ import { harnessConfigDirs, probeSandbox, sandboxStartupLines, type SandboxStatu
 import { ApiExecutor } from "../executors/anthropic-api.ts";
 import { CodexReadOnlyExecutor } from "../executors/codex-readonly.ts";
 import { CodexWriteExecutor } from "../executors/codex-write.ts";
-import { DEFAULT_TTS_URL, DEFAULT_TTS_VOICE, TtsExecutor, defaultAudioDir, isSafeRunId } from "../executors/tts.ts";
+import { TtsExecutor, defaultAudioDir, isSafeRunId } from "../executors/tts.ts";
 import { DigestExecutor } from "../executors/digest.ts";
 import { pipelineAudioBytes, pipelineAudioResponse } from "../services/pipeline-audio.ts";
 import { getRepoDiff } from "../services/repo-diff.ts";
@@ -120,7 +120,7 @@ import { buildWrapped, WRAPPED_DEFAULT_PERIOD, WRAPPED_PERIOD_MAX_CHARS } from "
 import { parseCursor } from "../services/feed.ts";
 import { AskError, createConcierge, type AskEvent } from "../services/concierge.ts";
 import { SqliteConversationStore } from "../services/conversations.ts";
-import { DEFAULT_STT_MODEL, DEFAULT_STT_URL, SttClient, SttError, transcribeVoiceRequest } from "../services/stt.ts";
+import { SttClient, SttError, transcribeVoiceRequest } from "../services/stt.ts";
 import { createReplyAudio, ReplyAudioError } from "../services/reply-audio.ts";
 import { loadScriptedConciergeRunner } from "../services/concierge-script.ts";
 import { needsYouFor, needsYouLogLine, type NeedsYouOptions } from "../services/needs-you.ts";
@@ -416,10 +416,9 @@ export interface CreateAppOptions {
    *  archive-scheduler's own default). */
   mergeHealthIntervalHours?: number;
   /** The local Kokoro text-to-speech service the "Make audio" pipeline
-   *  step calls (TtsExecutor, docs/SDD-ai-news-podcast.md §3.7). Read
-   *  once from `WISSEL_TTS_URL` / `WISSEL_TTS_VOICE` at the bootstrap
-   *  entrypoint; undefined fields use TtsExecutor's defaults
-   *  (http://127.0.0.1:8880, af_heart). */
+   *  step calls (TtsExecutor, docs/SDD-ai-news-podcast.md §3.7). Fixed
+   *  values for tests; a field left undefined is read from
+   *  `instanceSettings` (`ttsUrl`, `ttsVoice`) on each request. */
   tts?: { url?: string; voice?: string };
   /** Where a run's MP3 is written and served from (`WISSEL_AUDIO_DIR`).
    *  Defaults to `~/.wissel/audio`; tests point it at a temp dir. */
@@ -440,10 +439,9 @@ export interface CreateAppOptions {
    *  "tonight at 11" is measured at any hour. */
   conciergeNow?: () => Date;
   /** The local speaches speech-to-text service `POST /voice` calls
-   *  (src/services/stt.ts, docs/SDD-wissel-app.md §3.5). Read once from
-   *  `WISSEL_STT_URL` / `WISSEL_STT_MODEL` / `WISSEL_STT_LANGUAGE`;
-   *  undefined fields use SttClient's defaults (http://127.0.0.1:8000,
-   *  Systran/faster-whisper-small, language detected). */
+   *  (src/services/stt.ts, docs/SDD-wissel-app.md §3.5). Fixed values
+   *  for tests; url, model and language left undefined are read from
+   *  `settings` (`sttUrl`, `sttModel`, `sttLanguage`) on each request. */
   stt?: { url?: string; model?: string; language?: string; timeoutMs?: number; healthTimeoutMs?: number };
   /** Spoken replies (`POST /ask/:messageId/audio`) use the `tts` Kokoro
    *  with shorter waits than a podcast: Milton is waiting on the button.
@@ -515,7 +513,14 @@ export function createApp(
   // executeWriteTier the way WriteExecutor/CodexWriteExecutor are.
   // TtsExecutor too: it only writes an MP3 under audioDir, never a repo.
   const audioDir = opts.audioDir ?? defaultAudioDir();
-  const ttsExecutor = () => new TtsExecutor({ baseUrl: opts.tts?.url, voice: opts.tts?.voice, audioDir });
+  // Audio and voice read Settings on each request (docs/SDD-settings-tab.md
+  // §2.1, §4.3): a changed URL, voice or model is used next time, no restart.
+  // Instance settings (docs/SDD-settings-tab.md), shared with the
+  // /settings routes below.
+  const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
+  const ttsUrl = () => opts.tts?.url ?? instanceSettings?.get("ttsUrl");
+  const ttsVoice = () => opts.tts?.voice ?? instanceSettings?.get("ttsVoice");
+  const ttsExecutor = () => new TtsExecutor({ baseUrl: ttsUrl, voice: ttsVoice, audioDir });
   // DigestExecutor too: it only reads (this board, telemetry, lessons,
   // docs, read-only git) for the Wissel retrospective podcast's collect
   // step (docs/SDD-wissel-retro-podcast.md §3.1).
@@ -537,10 +542,8 @@ export function createApp(
   // through for that route (docs/SDD-identity-and-permissions.md §4.3).
   // Approvals bound to content (identity card 9): arming a PR first.
   const approvals = board instanceof SqliteBoard ? new ApprovalStore(board.db) : undefined;
-  // Instance settings (docs/SDD-settings-tab.md), and the start-up-only
-  // variables as they were at start (§2.2): a secret says only whether
-  // it is set.
-  const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
+  // The start-up-only variables as they were at start (§2.2): a secret
+  // says only whether it is set.
   const startupEnv = opts.startupEnv ?? process.env;
   const startupOnly = STARTUP_ONLY.map((s) => {
     const text = startupEnv[s.env];
@@ -1226,10 +1229,16 @@ export function createApp(
   // Voice (docs/SDD-wissel-app.md §3.5): notes become Ask text through
   // the local speaches service; replies become speech through the same
   // Kokoro, and Kokoro queue, as the podcasts.
-  const stt = new SttClient({ baseUrl: opts.stt?.url, model: opts.stt?.model, language: opts.stt?.language, timeoutMs: opts.stt?.timeoutMs, healthTimeoutMs: opts.stt?.healthTimeoutMs });
+  const stt = new SttClient({
+    baseUrl: () => opts.stt?.url ?? instanceSettings?.get("sttUrl"),
+    model: () => opts.stt?.model ?? instanceSettings?.get("sttModel"),
+    language: () => opts.stt?.language ?? instanceSettings?.get("sttLanguage"),
+    timeoutMs: opts.stt?.timeoutMs,
+    healthTimeoutMs: opts.stt?.healthTimeoutMs,
+  });
   const replyTts = new TtsExecutor({
-    baseUrl: opts.tts?.url,
-    voice: opts.tts?.voice,
+    baseUrl: ttsUrl,
+    voice: ttsVoice,
     audioDir,
     // One /health try: the queue already keeps our own podcasts from
     // overlapping, so a Kokoro that doesn't answer is down, and Milton
@@ -3363,15 +3372,15 @@ if (import.meta.main) {
   const mergeHealthEnabled = ["1", "true"].includes(process.env.WISSEL_MERGE_HEALTH ?? "");
   const mergeHealthIntervalHours = process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS ? Number(process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS) : 1;
 
-  // The "Make audio" pipeline step's local Kokoro service and where its
-  // MP3s go (docs/SDD-ai-news-podcast.md §3.7). Unset means TtsExecutor's
-  // defaults: http://127.0.0.1:8880, voice af_heart, ~/.wissel/audio.
-  const tts = { url: process.env.WISSEL_TTS_URL || undefined, voice: process.env.WISSEL_TTS_VOICE || undefined };
+  // Instance settings (docs/SDD-settings-tab.md §4.2): the environment is
+  // read once, here, and wins over a stored value. The "Make audio" step's
+  // Kokoro (WISSEL_TTS_URL, WISSEL_TTS_VOICE; docs/SDD-ai-news-podcast.md
+  // §3.7) and Ask's speaches (WISSEL_STT_URL, WISSEL_STT_MODEL,
+  // WISSEL_STT_LANGUAGE; docs/SDD-wissel-app.md §3.5) are read from it on
+  // each request.
+  const instanceSettings = new InstanceSettings(board.db);
+  // Where the step's MP3s go: start-up only (§2.2).
   const audioDir = process.env.WISSEL_AUDIO_DIR || undefined;
-
-  // Ask's voice notes (docs/SDD-wissel-app.md §3.5): the local speaches
-  // service. Unset means SttClient's defaults.
-  const stt = { url: process.env.WISSEL_STT_URL || undefined, model: process.env.WISSEL_STT_MODEL || undefined, language: process.env.WISSEL_STT_LANGUAGE || undefined };
 
   // e2e only (playwright.config.ts): Ask's concierge answers from a
   // checked-in script instead of `claude -p`, on its own one-harness pool
@@ -3429,9 +3438,8 @@ if (import.meta.main) {
       modelsCachePath,
       mergeHealthEnabled,
       mergeHealthIntervalHours,
-      tts,
+      instanceSettings,
       audioDir,
-      stt,
       schedulesEnabled: true,
       ...scripted,
     }), identity, grants, async (principalId, handle) => {
@@ -3507,9 +3515,10 @@ if (import.meta.main) {
       : "merge-health checking not started — set WISSEL_MERGE_HEALTH=1 to surface repos left mid-merge on the board",
   );
   console.log(
-    `pipeline audio: Kokoro TTS at ${tts.url ?? DEFAULT_TTS_URL} (voice ${tts.voice ?? DEFAULT_TTS_VOICE}), MP3s in ${audioDir ?? defaultAudioDir()} (WISSEL_TTS_URL, WISSEL_TTS_VOICE, WISSEL_AUDIO_DIR)`,
+    `pipeline audio: Kokoro TTS at ${instanceSettings.get("ttsUrl")} (voice ${instanceSettings.get("ttsVoice")}), MP3s in ${audioDir ?? defaultAudioDir()} (Settings or WISSEL_TTS_URL, WISSEL_TTS_VOICE; WISSEL_AUDIO_DIR)`,
   );
+  const sttLanguage = instanceSettings.get("sttLanguage");
   console.log(
-    `voice notes: speech to text at ${stt.url ?? DEFAULT_STT_URL} (model ${stt.model ?? DEFAULT_STT_MODEL}${stt.language ? `, language ${stt.language}` : ""}) (WISSEL_STT_URL, WISSEL_STT_MODEL, WISSEL_STT_LANGUAGE)`,
+    `voice notes: speech to text at ${instanceSettings.get("sttUrl")} (model ${instanceSettings.get("sttModel")}${sttLanguage ? `, language ${sttLanguage}` : ""}) (Settings or WISSEL_STT_URL, WISSEL_STT_MODEL, WISSEL_STT_LANGUAGE)`,
   );
 }
