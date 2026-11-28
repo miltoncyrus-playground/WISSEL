@@ -15,7 +15,20 @@ import { addMcpServer } from "../core/mcp-manifest.ts";
 import { Registry } from "../core/registry.ts";
 import { buildAccountStatus } from "../core/account-status.ts";
 import { Router } from "../core/router.ts";
-import { Orchestrator, startReReview, carriedCardSettings, grantAndRetry, finishResult, pushBackGateFailure, resolveHandoffAllowlist, resolveLiveTip, wireAutoIntegrator } from "../core/orchestrator.ts";
+import {
+  Orchestrator,
+  startReReview,
+  carriedCardSettings,
+  grantAndRetry,
+  finishResult,
+  pushBackGateFailure,
+  resolveHandoffAllowlist,
+  resolveLiveTip,
+  sweepRules,
+  type SweepSettings,
+  wireAutoIntegrator,
+} from "../core/orchestrator.ts";
+import { setLiveFlags } from "../core/live-flags.ts";
 import { reconcileOrphanedTasks, reconcileInterruptedReviewVerdicts, reconcileLandedMerges } from "../core/crash-recovery.ts";
 import { worktreeHasChanges, type MergeContext } from "../services/worktree.ts";
 import { validateMergeGate } from "../services/merge-gate.ts";
@@ -226,7 +239,12 @@ export interface CreateAppOptions {
   /** The runner the PR watcher calls `git` and `gh` with (runViaBun). */
   prWatchRunner?: CommandRunner;
   /** Starts the automatic sweep-on-every-event loop. Off by default —
-   *  matches the pre-existing WISSEL_ORCHESTRATOR gate. */
+   *  matches the pre-existing WISSEL_ORCHESTRATOR gate. This and the
+   *  four options below fix their value when given; left undefined, each
+   *  sweep reads the instance setting of the same name
+   *  (docs/SDD-settings-tab.md §4.3: `orchestrator`, `autoChain`,
+   *  `executeWriteTier`, `maxConcurrentTasks`, `sweepSpendCeilingUsd`),
+   *  so a change in Settings applies with no restart. */
   orchestratorEnabled?: boolean;
   /** WISSEL_AUTO_CHAIN=1: a chain-only orchestrator (docs/SDD-auto-chain.md).
    *  Reviews, and the rework a reviewer asks for, run on their own,
@@ -320,10 +338,11 @@ export interface CreateAppOptions {
   /** Turns on Remote Control for every claude-cli card run (board cards
    *  and pipeline steps, not Ask's chat), so each can be followed and
    *  steered from claude.ai/code or the Claude app — see
-   *  RunClaudeOptions.remoteControl. Read once from
-   *  `WISSEL_REMOTE_CONTROL` at the bootstrap entrypoint: on unless set
-   *  to 0 or false. Undefined here (tests, other callers) means off. */
-  remoteControl?: boolean;
+   *  RunClaudeOptions.remoteControl. The bootstrap entrypoint passes a
+   *  function reading the `remoteControl` setting (WISSEL_REMOTE_CONTROL
+   *  wins when set at start), read on each run. Undefined here (tests,
+   *  other callers) means off. */
+  remoteControl?: boolean | (() => boolean);
   /** The startup Bash sandbox preflight (probeSandbox,
    *  src/executors/sandbox.ts), handed to every WriteExecutor and shown
    *  on GET /version as `writeSandbox`. Undefined (tests, other
@@ -494,11 +513,6 @@ export function createApp(
   // run) actually wrote, whether or not `modelRefreshEnabled` is on.
   const modelsCachePath = opts.modelsCachePath ?? DEFAULT_MODELS_CACHE_PATH;
 
-  const executeWriteTier = opts.executeWriteTier ?? false;
-  // The chain's reworks are write-tier runs, so it needs the write executors
-  // even when the blanket flag is off; the sweep gate (isChainCard) keeps it
-  // to cards in a review lineage.
-  const autoChain = (opts.autoChain ?? false) && !opts.orchestratorEnabled;
   // Every claude-cli/codex-cli executor streams its subprocess's raw
   // JSONL straight into the durable task-output store as it runs — see
   // docs/SDD-live-task-output.md §3.2/§4. ApiExecutor is excluded: it
@@ -518,6 +532,22 @@ export function createApp(
   // Instance settings (docs/SDD-settings-tab.md), shared with the
   // /settings routes below.
   const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
+  // Running work (docs/SDD-settings-tab.md §4.3): read at each sweep. An
+  // option given to createApp fixes the value (tests); otherwise the
+  // setting, which its env var still wins over when set at start. Only a
+  // store passed in (the entrypoint's) is read here, never the fallback
+  // one above: that one reads process.env, and a test run inside a board
+  // with WISSEL_ORCHESTRATOR=1 must not start routing its own cards.
+  const sweepStore = opts.instanceSettings;
+  const sweepSettings = (): SweepSettings => ({
+    orchestrator: opts.orchestratorEnabled ?? sweepStore?.get("orchestrator") ?? false,
+    executeWriteTier: opts.executeWriteTier ?? sweepStore?.get("executeWriteTier") ?? false,
+    autoChain: opts.autoChain ?? sweepStore?.get("autoChain") ?? false,
+    maxConcurrentTasks: opts.maxConcurrentTasks ?? sweepStore?.get("maxConcurrentTasks"),
+    sweepSpendCeilingUsd: opts.spendCeilingUsd ?? sweepStore?.get("sweepSpendCeilingUsd"),
+  });
+  /** Whether the automatic loop routes anything right now. */
+  const sweepOn = () => sweepRules(sweepSettings()).routes;
   const ttsUrl = () => opts.tts?.url ?? instanceSettings?.get("ttsUrl");
   const ttsVoice = () => opts.tts?.voice ?? instanceSettings?.get("ttsVoice");
   const ttsExecutor = () => new TtsExecutor({ baseUrl: ttsUrl, voice: ttsVoice, audioDir });
@@ -578,7 +608,10 @@ export function createApp(
     ttsExecutor(),
     digestExecutor(),
   ];
-  if (executeWriteTier || autoChain) autoExecutors.push(writeExecutor(), codexWriteExecutor());
+  // Always in the pool: `executeWriteTier` (or auto-chain) can be turned on
+  // without a restart, and the orchestrator checks it per run, handing
+  // write-tier work off while it is off (Orchestrator.process).
+  autoExecutors.push(writeExecutor(), codexWriteExecutor());
   const manualExecutors: Executor[] = opts.manualExecutors ?? [
     new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk, remoteControl: opts.remoteControl }),
     new ApiExecutor(),
@@ -1111,7 +1144,10 @@ export function createApp(
       cards: await board.list(),
       ownerTasks: ownerTasks?.list("open") ?? [],
       queued: outbound?.list({ workstreamId: ws.id, queuedOnly: true }).length ?? 0,
-      ...(opts.maxConcurrentTasks ? { cap: opts.maxConcurrentTasks } : {}),
+      ...(() => {
+        const cap = sweepSettings().maxConcurrentTasks;
+        return cap ? { cap } : {};
+      })(),
       host: readHost(join(homedir(), ".wissel"), [tmpdir()]),
       now: new Date(),
     });
@@ -1181,7 +1217,7 @@ export function createApp(
     // Orchestrator.process) only get re-checked on a sweep, and a
     // harness toggle isn't a board event, so trigger one here.
     afterEnable: () => {
-      if (opts.orchestratorEnabled || autoChain) void orchestrator.sweep();
+      if (sweepOn()) void orchestrator.sweep();
     },
   };
   const mcpControl: McpControlDeps = { mcpServers, mcpServersPath, reachability: mcpServerReachabilityOpts };
@@ -1266,8 +1302,9 @@ export function createApp(
     autoExecutors,
     telemetry,
     {
-      executeWriteTier: executeWriteTier || autoChain,
-      chainOnly: autoChain,
+      // orchestrator, executeWriteTier, autoChain and the two caps, read
+      // on each sweep (docs/SDD-settings-tab.md §4.3).
+      settings: sweepSettings,
       holdNewWork,
       startConditions: async (task, byId) => {
         const unmet = await conditionChecker.firstUnmet(task.waitsFor ?? [], byId, (t) => resolveLiveTip(t, byId));
@@ -1280,8 +1317,6 @@ export function createApp(
       onHarnessLimit: (e, harness) => void raiseHarnessLimitTask(e, harness),
       merge: mergeContext,
       harnesses,
-      maxConcurrentTasks: opts.maxConcurrentTasks,
-      spendCeilingUsd: opts.spendCeilingUsd,
       memoryPath: opts.memoryPath,
       // A rate-limited pipeline step resumes on the same context POST
       // /pipelines/:id/run starts it with (docs/SDD-pipelines.md §3.8).
@@ -1328,7 +1363,17 @@ export function createApp(
     });
     console.log(`crash recovery: recovered ${recoveredCount} interrupted review verdict(s)`);
   })();
-  if (opts.orchestratorEnabled || autoChain) void crashRecoveryReady.then(() => orchestrator.start());
+  if (sweepOn()) void crashRecoveryReady.then(() => orchestrator.start());
+  // Turning the orchestrator (or auto-chain) on in Settings starts the loop
+  // with no restart; turning it off stops new routing, and running cards
+  // finish (docs/SDD-settings-tab.md §7). A changed cap or write-tier
+  // switch sweeps again, so it applies at once.
+  const SWEEP_KEYS = new Set<string>(["orchestrator", "executeWriteTier", "autoChain", "maxConcurrentTasks", "sweepSpendCeilingUsd"]);
+  sweepStore?.onChanged((key) => {
+    if (!SWEEP_KEYS.has(key)) return;
+    if (sweepOn()) void crashRecoveryReady.then(() => orchestrator.start());
+    else if (orchestrator.running) orchestrator.stop();
+  });
   // Always wired, regardless of WISSEL_ORCHESTRATOR — a completed
   // subtask set should get its integrator card queued the moment it
   // completes, the same way spawnReviewerTask always queues a reviewer
@@ -3308,23 +3353,20 @@ if (import.meta.main) {
   const writeSandbox = await probeSandbox(undefined, ["0", "false", "off"].includes(process.env.WISSEL_WRITE_SANDBOX ?? ""));
   const writeSandboxDenyRead = [...harnessConfigDirs(harnesses.all().map((h) => h.env)), `${dbPath}*`];
 
-  // Off by default: this loop routes eligible tasks automatically the
-  // moment they appear. Read-only agents run in-process; write-tier
-  // agents are only decided and handed off (unless executeWriteTier is
-  // also on) — nothing here spawns or supervises execution beyond that,
-  // so the blast radius is "an agent gets picked without a human
-  // clicking route," not "unattended code changes." The board's manual
-  // "Run" button works either way — see createApp's manualExecutors.
-  const orchestratorEnabled = ["1", "true"].includes(process.env.WISSEL_ORCHESTRATOR ?? "");
-  const executeWriteTier = ["1", "true"].includes(process.env.WISSEL_EXECUTE_WRITE_TIER ?? "");
-  // Reviews and review-requested reworks run on their own; fresh cards wait
-  // for a human Run (docs/SDD-auto-chain.md).
-  const autoChain = ["1", "true"].includes(process.env.WISSEL_AUTO_CHAIN ?? "");
-  // Undefined (unlimited) unless explicitly set — see
-  // Orchestrator.sweep's own doc comments for what each guards against.
-  // Only meaningful once orchestratorEnabled is also on.
-  const maxConcurrentTasks = process.env.WISSEL_MAX_CONCURRENT_TASKS ? Number(process.env.WISSEL_MAX_CONCURRENT_TASKS) : undefined;
-  const spendCeilingUsd = process.env.WISSEL_SWEEP_SPEND_CEILING_USD ? Number(process.env.WISSEL_SWEEP_SPEND_CEILING_USD) : undefined;
+  // Instance settings (docs/SDD-settings-tab.md §4.2): the environment is
+  // read once, here, and wins over a stored value. Running work (§4.3) is
+  // read from it live: createApp's sweep reads orchestrator,
+  // executeWriteTier, autoChain, maxConcurrentTasks and
+  // sweepSpendCeilingUsd on each pass (WISSEL_ORCHESTRATOR and friends,
+  // all off or unlimited by default); reviewGuard, autoMerge and
+  // parallelHint through the flag helpers (src/core/live-flags.ts);
+  // remoteControl on each run. The "Make audio" step's Kokoro
+  // (WISSEL_TTS_URL, WISSEL_TTS_VOICE; docs/SDD-ai-news-podcast.md §3.7)
+  // and Ask's speaches (WISSEL_STT_URL, WISSEL_STT_MODEL,
+  // WISSEL_STT_LANGUAGE; docs/SDD-wissel-app.md §3.5) are read from it on
+  // each request.
+  const instanceSettings = new InstanceSettings(board.db);
+  setLiveFlags((key) => instanceSettings.get(key));
 
   // Off by default: wissel learning from its own session history (see
   // docs/SDD-memory-curator.md). WISSEL_MEMORY_INTERVAL_HOURS only
@@ -3346,8 +3388,9 @@ if (import.meta.main) {
   // the result.
   const injectMemory = ["1", "true"].includes(process.env.WISSEL_MEMORY_INJECTION ?? "");
   // On by default: every claude-cli card run gets a Remote Control
-  // session (see CreateAppOptions.remoteControl). 0/false turns it off.
-  const remoteControl = !["0", "false"].includes((process.env.WISSEL_REMOTE_CONTROL ?? "").toLowerCase());
+  // session (see CreateAppOptions.remoteControl). The `remoteControl`
+  // setting, read on each run; WISSEL_REMOTE_CONTROL=0/false turns it off.
+  const remoteControl = () => instanceSettings.get("remoteControl");
 
   // Off by default: task cards auto-archiving 24h after they land on
   // `done` (see docs/SDD-task-archiving.md). WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS
@@ -3372,13 +3415,6 @@ if (import.meta.main) {
   const mergeHealthEnabled = ["1", "true"].includes(process.env.WISSEL_MERGE_HEALTH ?? "");
   const mergeHealthIntervalHours = process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS ? Number(process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS) : 1;
 
-  // Instance settings (docs/SDD-settings-tab.md §4.2): the environment is
-  // read once, here, and wins over a stored value. The "Make audio" step's
-  // Kokoro (WISSEL_TTS_URL, WISSEL_TTS_VOICE; docs/SDD-ai-news-podcast.md
-  // §3.7) and Ask's speaches (WISSEL_STT_URL, WISSEL_STT_MODEL,
-  // WISSEL_STT_LANGUAGE; docs/SDD-wissel-app.md §3.5) are read from it on
-  // each request.
-  const instanceSettings = new InstanceSettings(board.db);
   // Where the step's MP3s go: start-up only (§2.2).
   const audioDir = process.env.WISSEL_AUDIO_DIR || undefined;
 
@@ -3414,16 +3450,11 @@ if (import.meta.main) {
       prWatch: process.env.WISSEL_PR_WATCH !== "0",
       ...(chat ? { chat } : {}),
       hardLimits,
-      orchestratorEnabled,
-      autoChain,
-      executeWriteTier,
       harnesses,
       harnessesPath,
       mcpServers,
       mcpServersPath,
       tickets,
-      maxConcurrentTasks,
-      spendCeilingUsd,
       memoryCurationEnabled,
       memoryIntervalHours,
       memoryPath,
@@ -3468,11 +3499,11 @@ if (import.meta.main) {
   console.log(`version: ${v.commitShort}${v.dirty ? "+dirty" : ""} (${v.branch})`);
   for (const line of sandboxStartupLines(writeSandbox)) (writeSandbox.state === "unavailable" ? console.error : console.log)(line);
   console.log(
-    orchestratorEnabled
-      ? `wissel orchestrator running${executeWriteTier ? " — executing write-tier work locally, no agetor handoff" : ""}`
-      : autoChain
+    instanceSettings.get("orchestrator")
+      ? `wissel orchestrator running${instanceSettings.get("executeWriteTier") ? " — executing write-tier work locally, no agetor handoff" : ""}`
+      : instanceSettings.get("autoChain")
         ? "wissel auto chain on: reviews and review-requested reworks run on their own (write tier included); every other card waits for Run"
-        : "wissel orchestrator not started — set WISSEL_ORCHESTRATOR=1 to route tasks automatically",
+        : "wissel orchestrator not started — turn it on in Setup > Settings (or WISSEL_ORCHESTRATOR=1) to route tasks automatically",
   );
   console.log(
     harnesses.all().length
@@ -3490,7 +3521,7 @@ if (import.meta.main) {
       : "memory curation not started — set WISSEL_MEMORY_CURATION=1 to let wissel learn from its own session history",
   );
   console.log(
-    remoteControl
+    remoteControl()
       ? "remote control on: every claude card run is a claude.ai/code session you can follow (WISSEL_REMOTE_CONTROL=0 turns it off)"
       : "remote control off: card runs are not visible in claude.ai/code (WISSEL_REMOTE_CONTROL=0)",
   );

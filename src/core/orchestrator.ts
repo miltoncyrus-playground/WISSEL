@@ -6,6 +6,7 @@ import { cardPrincipal, HarnessOverrideError, type HarnessPool } from "./harness
 import { describeHarnessLimit, harnessLimitEvent, type HarnessLimitEvent } from "./harness-limit.ts";
 import type { Registry } from "./registry.ts";
 import type { Router } from "./router.ts";
+import { liveFlag } from "./live-flags.ts";
 import type { CommandRunner } from "../executors/claude-cli.ts";
 import { runViaBun } from "../executors/claude-cli.ts";
 import {
@@ -755,8 +756,14 @@ export const MAX_PUSHBACKS = 5;
  * lineages behave as before): before a write-tier result is handed to the
  * reviewer, look at what it actually changed in its worktree.
  */
-export function reviewGuardOn(env: Record<string, string | undefined> = process.env): boolean {
-  return ["1", "true", "on", "yes"].includes((env.WISSEL_REVIEW_GUARD ?? "").trim().toLowerCase());
+export function reviewGuardOn(env?: Record<string, string | undefined>): boolean {
+  // No `env`: the live `reviewGuard` setting (src/core/live-flags.ts) when
+  // the board registered one, else process.env.
+  if (!env) {
+    const live = liveFlag("reviewGuard");
+    if (live !== undefined) return live;
+  }
+  return ["1", "true", "on", "yes"].includes(((env ?? process.env).WISSEL_REVIEW_GUARD ?? "").trim().toLowerCase());
 }
 
 export type ReviewGuardDecision = "review" | "no-diff" | "unchanged";
@@ -988,8 +995,14 @@ export function inheritedPlacement(parent: Pick<TaskCard, "harnessOverride" | "m
  * for a human Merge. Unset keeps today's behaviour.
  * docs/SDD-merge-target.md.
  */
-export function autoMergeSwitchOn(env: Record<string, string | undefined> = process.env): boolean {
-  const v = (env.WISSEL_AUTO_MERGE ?? "").trim().toLowerCase();
+export function autoMergeSwitchOn(env?: Record<string, string | undefined>): boolean {
+  // No `env`: the live `autoMerge` setting (src/core/live-flags.ts) when
+  // the board registered one, else process.env.
+  if (!env) {
+    const live = liveFlag("autoMerge");
+    if (live !== undefined) return live;
+  }
+  const v = ((env ?? process.env).WISSEL_AUTO_MERGE ?? "").trim().toLowerCase();
   return !(v === "0" || v === "off" || v === "false" || v === "no");
 }
 
@@ -1731,6 +1744,52 @@ export interface OrchestratorOptions {
    *  `notBefore` against, in ms. Defaults to Date.now; tests pass a fake
    *  one to pin "before" and "after" without waiting. */
   now?: () => number;
+  /** The running-work settings (docs/SDD-settings-tab.md §2.1, §4.3), read
+   *  at the start of every sweep and every run, not once at construction,
+   *  so a change in Setup > Settings applies to the next sweep with no
+   *  restart. When given, it replaces `executeWriteTier`, `chainOnly`,
+   *  `maxConcurrentTasks` and `spendCeilingUsd` above. With neither
+   *  `orchestrator` nor `autoChain` on, a sweep routes nothing; cards
+   *  already running carry on (§7). Undefined keeps the fixed options and
+   *  a sweep that always routes, as before (tests). */
+  settings?: () => SweepSettings;
+}
+
+/** What `OrchestratorOptions.settings` gives: the instance settings of the
+ *  same names (src/core/instance-settings.ts). */
+export interface SweepSettings {
+  orchestrator: boolean;
+  executeWriteTier: boolean;
+  /** Null or undefined: no limit. */
+  maxConcurrentTasks?: number | null;
+  /** Null or undefined: no limit. */
+  sweepSpendCeilingUsd?: number | null;
+  autoChain: boolean;
+}
+
+/** What a sweep or a run goes by, from the getter or the fixed options. */
+interface SweepRules {
+  /** False: the sweep routes nothing. */
+  routes: boolean;
+  chainOnly: boolean;
+  executeWriteTier: boolean;
+  maxConcurrentTasks?: number;
+  spendCeilingUsd?: number;
+}
+
+/** The rules a set of running-work settings gives. Auto-chain only narrows
+ *  the sweep when the orchestrator isn't already routing everything; its
+ *  reworks are write-tier runs, so it runs the write tier too
+ *  (docs/SDD-auto-chain.md). */
+export function sweepRules(s: SweepSettings): SweepRules {
+  const chainOnly = s.autoChain && !s.orchestrator;
+  return {
+    routes: s.orchestrator || s.autoChain,
+    chainOnly,
+    executeWriteTier: s.executeWriteTier || chainOnly,
+    maxConcurrentTasks: s.maxConcurrentTasks ?? undefined,
+    spendCeilingUsd: s.sweepSpendCeilingUsd ?? undefined,
+  };
 }
 
 /** Midnight UTC on `now`'s calendar day — the window `spendCeilingUsd`
@@ -1790,6 +1849,24 @@ export class Orchestrator {
     return this.opts.now ? this.opts.now() : Date.now();
   }
 
+  /** The running-work rules at this moment: the settings getter when
+   *  given, else the fixed options. */
+  private rules(): SweepRules {
+    if (this.opts.settings) return sweepRules(this.opts.settings());
+    return {
+      routes: true,
+      chainOnly: this.opts.chainOnly === true,
+      executeWriteTier: this.opts.executeWriteTier === true,
+      maxConcurrentTasks: this.opts.maxConcurrentTasks,
+      spendCeilingUsd: this.opts.spendCeilingUsd,
+    };
+  }
+
+  /** Whether start() has been called and stop() hasn't since. */
+  get running(): boolean {
+    return this.started;
+  }
+
   /** When the wake-up is armed for (ms), or undefined if none is. */
   get nextWakeAt(): number | undefined {
     return this.retryTimer ? this.retryTimerAt : undefined;
@@ -1799,6 +1876,11 @@ export class Orchestrator {
    *  make a previously-blocked task eligible, and when the earliest
    *  `retryAfter` or `notBefore` comes due. */
   start(): void {
+    // Already listening: just sweep, never a second listener.
+    if (this.started) {
+      void this.sweep();
+      return;
+    }
     this.started = true;
     this.board.events.on("event", this.onBoardEvent);
     void this.sweep();
@@ -1849,6 +1931,11 @@ export class Orchestrator {
    *  on `await sweep()` meaning "this round is done," not just "started."
    *  Public so it can also be triggered manually (a future `wissel tick`). */
   async sweep(): Promise<void> {
+    // Read once per sweep (docs/SDD-settings-tab.md §4.3): a change in
+    // Settings applies from the next sweep. Off routes nothing new; a card
+    // already in flight carries on (§7).
+    const rules = this.rules();
+    if (!rules.routes) return;
     const tasks = await this.board.list();
     const byId = new Map(tasks.map((t) => [t.id, t]));
     this.scheduleRetryWake(tasks);
@@ -1858,16 +1945,16 @@ export class Orchestrator {
     // Computed once per sweep() call, not per task — see
     // OrchestratorOptions.spendCeilingUsd's own doc comment for why this
     // is a coarse per-round guard, not a precise per-dispatch meter.
-    const spentToday =
-      this.opts.spendCeilingUsd !== undefined && this.telemetry ? await this.telemetry.sumCostSince(startOfUtcDay(new Date())) : undefined;
-    const overSpendCeiling = spentToday !== undefined && this.opts.spendCeilingUsd !== undefined && spentToday >= this.opts.spendCeilingUsd;
+    const ceiling = rules.spendCeilingUsd;
+    const spentToday = ceiling !== undefined && this.telemetry ? await this.telemetry.sumCostSince(startOfUtcDay(new Date())) : undefined;
+    const overSpendCeiling = spentToday !== undefined && ceiling !== undefined && spentToday >= ceiling;
 
     for (const task of tasks) {
       if (this.inFlight.has(task.id)) continue;
       if (task.routedTo) continue; // already routed — a human or a prior run owns it now
       if (task.status !== "inbox" && task.status !== "ready") continue;
       // Chain-only: the review/rework loop runs on its own, nothing else.
-      if (this.opts.chainOnly && !isChainCard(task)) continue;
+      if (rules.chainOnly && !isChainCard(task)) continue;
       // pipeline-runner.ts owns every card in a run (root and steps) and
       // picks each step's agent from the definition, never the Router.
       // Without this, the board event from creating a card triggered a
@@ -1878,7 +1965,7 @@ export class Orchestrator {
       // The one exception: a step a 429 sent back to wait. The runner
       // returned long ago, so nothing but this sweep comes back for it.
       if (task.pipelineId !== undefined) {
-        if (this.isDuePipelineRetry(task, tasks) && !overSpendCeiling && !this.atConcurrencyCap()) {
+        if (this.isDuePipelineRetry(task, tasks) && !overSpendCeiling && !this.atConcurrencyCap(rules)) {
           this.inFlight.add(task.id);
           pending.push(this.resumePipelineStep(task).finally(() => this.inFlight.delete(task.id)));
         }
@@ -1917,7 +2004,7 @@ export class Orchestrator {
         this.waitingForCondition.delete(task.id);
       }
 
-      if (this.atConcurrencyCap()) continue;
+      if (this.atConcurrencyCap(rules)) continue;
       if (overSpendCeiling) continue;
 
       try {
@@ -1932,8 +2019,8 @@ export class Orchestrator {
     await Promise.all(pending);
   }
 
-  private atConcurrencyCap(): boolean {
-    return this.opts.maxConcurrentTasks !== undefined && this.inFlight.size >= this.opts.maxConcurrentTasks;
+  private atConcurrencyCap(rules: SweepRules): boolean {
+    return rules.maxConcurrentTasks !== undefined && this.inFlight.size >= rules.maxConcurrentTasks;
   }
 
   /** A pipeline step (not a root) waiting in inbox/ready on a
@@ -2054,7 +2141,7 @@ export class Orchestrator {
       // like read-only does, so a missing one is an error here too rather
       // than silently falling back to handoff (that would be a
       // confusing, decision-dependent surprise).
-      const runsHere = agent.tier !== "write" || this.opts.executeWriteTier === true || override?.forceExecute === true;
+      const runsHere = agent.tier !== "write" || this.rules().executeWriteTier || override?.forceExecute === true;
       const executorPool = override?.executors ?? this.executors;
       // Resolved but not yet recorded: recordDecision() sets routedTo, and
       // the sweep skips anything already routed — recording before we know
