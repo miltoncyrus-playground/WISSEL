@@ -305,6 +305,9 @@ export const WRITE_ROUTES: RouteRule[] = [
   r("POST", "/admin/restart-when-idle", ["host.admin"]),
   r("DELETE", "/admin/restart-when-idle", ["host.admin"]),
   r("POST", "/admin/pr-watch", ["host.admin"]),
+  // Instance settings (docs/SDD-settings-tab.md §4.4).
+  r("POST", "/settings/*", ["host.admin"]),
+  r("DELETE", "/settings/*", ["host.admin"]),
   // Members, grants and tokens.
   r("POST", "/members", ["member.manage"]),
   r("POST", "/members/*/disable", ["member.manage"]),
