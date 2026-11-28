@@ -28,14 +28,15 @@ import {
   type SweepSettings,
   wireAutoIntegrator,
 } from "../core/orchestrator.ts";
-import { setLiveFlags } from "../core/live-flags.ts";
+import { liveSettings, setLiveFlags, setLiveSettings, type SettingsGetter } from "../core/live-flags.ts";
+import { everyInterval, HOUR_MS, restartable, type LiveSettingsSource, type Restartable } from "../services/restartable.ts";
 import { reconcileOrphanedTasks, reconcileInterruptedReviewVerdicts, reconcileLandedMerges } from "../core/crash-recovery.ts";
 import { worktreeHasChanges, type MergeContext } from "../services/worktree.ts";
 import { validateMergeGate } from "../services/merge-gate.ts";
 import { validateProjectSettings } from "../services/project-settings.ts";
 import { PipelineHeldError, PipelineNotFoundError, PipelineRepoRequiredError, resumePipelineStep, runPipelineNow, type PipelineRunDeps } from "../core/pipeline-runner.ts";
 import { detectSupervisor, RestartWhenIdle } from "../services/restart-when-idle.ts";
-import { HostGuard, readHost, thresholdsFromEnv } from "../services/host-guard.ts";
+import { HostGuard, readHost, thresholdsFromEnv, hostGuardOn } from "../services/host-guard.ts";
 import { PR_WATCH_INTERVAL_MS, PrWatcher } from "../services/pr-watcher.ts";
 import { MERGE_FORWARD_LABEL, mergeForward } from "../services/merge-forward.ts";
 import { docCommentReader, readOwnerComments, type CommentReader } from "../services/owner-comments.ts";
@@ -150,7 +151,7 @@ import { leaverTask, stopCardsOf } from "../services/leavers.ts";
 import { raiseOpenBindTask } from "../services/open-bind-task.ts";
 import { AuthorizationLog, OWNER_PRINCIPAL_ID, withAuthorizationRecords } from "../services/authorization.ts";
 import { PolicyRevisions } from "../services/policy-revision.ts";
-import { APPLIES_TEXT, isSettingKey, settingDef, STARTUP_ONLY, STARTUP_WHY } from "../core/instance-settings.ts";
+import { APPLIES_TEXT, isSettingKey, settingDef, STARTUP_ONLY, STARTUP_WHY, type SettingKey, type SettingValues } from "../core/instance-settings.ts";
 import { envLockedError, InstanceSettings } from "../services/instance-settings.ts";
 import type { Executor, NeedsYou, PipelineGraph, RoutingDecision, TaskCard, TaskResult } from "../core/types.ts";
 
@@ -225,17 +226,26 @@ export interface CreateAppOptions {
   /** A card run's own credentials (identity card 8), for the orchestrator. */
   cardCredentials?: (task: TaskCard) => { env: Record<string, string>; revoke: () => void } | undefined;
   /** The host guard (docs/SDD-coordinator.md §4.12). Unset: one is made
-   *  when WISSEL_HOST_GUARD=1, reading the host every 30 s. A test's own
-   *  is refreshed by the test. */
+   *  that reads the host every 30 s while the `hostGuard` setting is on
+   *  (WISSEL_HOST_GUARD=1 at start, or Setup > Settings), its thresholds
+   *  read at each reading. A test's own is refreshed by the test. */
   hostGuard?: HostGuard;
   /** The hard limits (hard-limits.yaml, docs/SDD-coordinator.md §6),
    *  read once at start. Defaults when absent. */
   hardLimits?: HardLimits;
   /** Look at every delivered card's PR once a minute (src/services/
-   *  pr-watcher.ts). The server's start-up turns it on unless
-   *  WISSEL_PR_WATCH=0; tests leave it off and tick a watcher of their
-   *  own through POST /admin/pr-watch. */
+   *  pr-watcher.ts). A value given fixes it; left undefined, the
+   *  `prWatch` setting of `instanceSettings` turns it on and off live
+   *  (on by default, off with WISSEL_PR_WATCH=0), and with no store it
+   *  is off. Tests leave it off and tick a watcher of their own through
+   *  POST /admin/pr-watch. */
   prWatch?: boolean;
+  /** Run the digests and the executor's flush, which belong to the real
+   *  server only. The bootstrap sets it from the start-up env
+   *  (WISSEL_PR_WATCH !== "0"), never from the stored `prWatch` setting,
+   *  so turning the PR watcher off in Settings leaves them running.
+   *  Tests leave it off. */
+  backgroundTimers?: boolean;
   /** The runner the PR watcher calls `git` and `gh` with (runViaBun). */
   prWatchRunner?: CommandRunner;
   /** Starts the automatic sweep-on-every-event loop. Off by default —
@@ -328,13 +338,13 @@ export interface CreateAppOptions {
    *  curation (memoryCurationEnabled above, `writeMemoryLessons`, `GET
    *  /memory`) keeps running exactly as before regardless of this flag;
    *  this only controls whether the result ever reaches an agent's
-   *  prompt. Read once from `WISSEL_MEMORY_INJECTION` at the
-   *  `src/api/server.ts` bootstrap entrypoint (same convention as every
-   *  other `WISSEL_*` flag) and passed straight through here — threaded
-   *  into every executor built below and from there into
-   *  `runClaude`/`runCodex`; no executor or run function ever reads
-   *  `process.env` itself. */
-  injectMemory?: boolean;
+   *  prompt. A value given here fixes it (tests); left undefined, the
+   *  `memoryInjection` setting of `instanceSettings` is read on each run
+   *  (docs/SDD-settings-tab.md §2.1; WISSEL_MEMORY_INJECTION still wins
+   *  when set at start). Threaded into every executor built below and
+   *  from there into `runClaude`/`runCodex`; no executor or run function
+   *  ever reads `process.env` itself. */
+  injectMemory?: boolean | (() => boolean);
   /** Turns on Remote Control for every claude-cli card run (board cards
    *  and pipeline steps, not Ask's chat), so each can be followed and
    *  steered from claude.ai/code or the Claude app — see
@@ -548,6 +558,39 @@ export function createApp(
   });
   /** Whether the automatic loop routes anything right now. */
   const sweepOn = () => sweepRules(sweepSettings()).routes;
+  // Background jobs and coordinator timers (§4.3, build plan item 4): each
+  // timer is `restartable`, re-armed when its interval or switch changes.
+  // As with the sweep, an option given to createApp fixes the value
+  // (tests), else the store passed in. With no store, the jobs that only
+  // ever started from an option stay off; the rest read what they read
+  // before Settings: the registered getter, else process.env.
+  const fixedTimerSettings: Partial<SettingValues> = {
+    memoryCuration: opts.memoryCurationEnabled,
+    memoryIntervalHours: opts.memoryIntervalHours,
+    autoArchive: opts.autoArchiveEnabled,
+    archiveCheckIntervalHours: opts.archiveCheckIntervalHours,
+    modelRefresh: opts.modelRefreshEnabled,
+    modelRefreshIntervalHours: opts.modelRefreshIntervalHours,
+    mergeHealth: opts.mergeHealthEnabled,
+    mergeHealthIntervalHours: opts.mergeHealthIntervalHours,
+    prWatch: opts.prWatch,
+    ...(typeof opts.injectMemory === "boolean" ? { memoryInjection: opts.injectMemory } : {}),
+  };
+  const offWithoutStore = new Set<SettingKey>(["memoryCuration", "autoArchive", "modelRefresh", "mergeHealth", "prWatch", "memoryInjection"]);
+  const timerSetting: SettingsGetter = <K extends SettingKey>(key: K): SettingValues[K] => {
+    const fixed = fixedTimerSettings[key];
+    if (fixed !== undefined) return fixed as SettingValues[K];
+    if (sweepStore) return sweepStore.get(key);
+    if (offWithoutStore.has(key)) return false as SettingValues[K];
+    const live = liveSettings();
+    if (live) return live(key);
+    const def = settingDef(key);
+    const raw = process.env[def.env];
+    return (raw === undefined ? undefined : def.parse(raw)) ?? def.default;
+  };
+  const timerSource: LiveSettingsSource = { get: timerSetting, ...(sweepStore ? { onChanged: (fn) => sweepStore.onChanged(fn) } : {}) };
+  /** Memory injection (§2.1), read on each run. */
+  const injectMemory = () => (typeof opts.injectMemory === "function" ? opts.injectMemory() : timerSetting("memoryInjection"));
   const ttsUrl = () => opts.tts?.url ?? instanceSettings?.get("ttsUrl");
   const ttsVoice = () => opts.tts?.voice ?? instanceSettings?.get("ttsVoice");
   const ttsExecutor = () => new TtsExecutor({ baseUrl: ttsUrl, voice: ttsVoice, audioDir });
@@ -590,7 +633,7 @@ export function createApp(
   const writeExecutor = () =>
     new WriteExecutor({
       memoryPath: opts.memoryPath,
-      injectMemory: opts.injectMemory,
+      injectMemory,
       mcpServers,
       onChunk: onTaskOutputChunk,
       remoteControl: opts.remoteControl,
@@ -600,11 +643,11 @@ export function createApp(
       worktreeSetupFor,
     });
   const codexWriteExecutor = () =>
-    new CodexWriteExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk, settingsFor, worktreeSetupFor });
+    new CodexWriteExecutor({ memoryPath: opts.memoryPath, injectMemory, mcpServers, onChunk: onTaskOutputChunk, settingsFor, worktreeSetupFor });
   const autoExecutors: Executor[] = [
-    new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk, remoteControl: opts.remoteControl }),
+    new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory, mcpServers, onChunk: onTaskOutputChunk, remoteControl: opts.remoteControl }),
     new ApiExecutor(),
-    new CodexReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk }),
+    new CodexReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory, mcpServers, onChunk: onTaskOutputChunk }),
     ttsExecutor(),
     digestExecutor(),
   ];
@@ -613,9 +656,9 @@ export function createApp(
   // write-tier work off while it is off (Orchestrator.process).
   autoExecutors.push(writeExecutor(), codexWriteExecutor());
   const manualExecutors: Executor[] = opts.manualExecutors ?? [
-    new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk, remoteControl: opts.remoteControl }),
+    new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory, mcpServers, onChunk: onTaskOutputChunk, remoteControl: opts.remoteControl }),
     new ApiExecutor(),
-    new CodexReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory, mcpServers, onChunk: onTaskOutputChunk }),
+    new CodexReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory, mcpServers, onChunk: onTaskOutputChunk }),
     writeExecutor(),
     codexWriteExecutor(),
     ttsExecutor(),
@@ -675,7 +718,7 @@ export function createApp(
       exit: (code) => process.exit(code),
     });
   board.events?.on("event", () => void restart.check());
-  // The host guard (WISSEL_HOST_GUARD=1, or a test's own) holds new
+  // The host guard (the `hostGuard` setting, or a test's own) holds new
   // work while the host is short of room; set up below, once owner
   // tasks exist.
   let hostGuard: HostGuard | undefined;
@@ -818,9 +861,11 @@ export function createApp(
     );
   };
   // Once a day per workstream with a review doc (checked hourly); off
-  // with WISSEL_OWNER_COMMENTS=0.
-  if (process.env.WISSEL_OWNER_COMMENTS !== "0") {
-    setInterval(() => {
+  // with the `ownerComments` setting (WISSEL_OWNER_COMMENTS=0).
+  /** Every restartable timer this app started, by name. */
+  const timers: Record<string, Restartable> = {};
+  timers.ownerComments = restartable(
+    everyInterval(() => {
       for (const ws of workstreams?.list() ?? []) {
         if (!ws.reviewDoc) continue;
         void readOwnerCommentsFor(ws.id, false).then(
@@ -828,8 +873,11 @@ export function createApp(
           (e) => console.error(`owner comments: ${ws.name}: ${(e as Error).message}`),
         );
       }
-    }, 60 * 60 * 1000).unref?.();
-  }
+    }),
+    HOUR_MS,
+    "ownerComments",
+    timerSource,
+  );
   const raiseHarnessLimitTask = async (e: HarnessLimitEvent, harness: { env?: Record<string, string> }) => {
     const task = harnessLimitTask(e, harness.env?.CLAUDE_CONFIG_DIR);
     if (!task || !ownerTasks) return;
@@ -862,11 +910,15 @@ export function createApp(
     const ev = boardInboxEvent(e);
     if (ev) dispatcher?.push(ev);
   });
+  // Made whenever owner tasks exist, and switched by the `hostGuard`
+  // setting at each reading (§2.1: "next reading"); its thresholds are
+  // read at each reading too.
   hostGuard =
     opts.hostGuard ??
-    (process.env.WISSEL_HOST_GUARD === "1" && ownerTasks
+    (ownerTasks
       ? new HostGuard({
-          thresholds: thresholdsFromEnv(process.env),
+          enabled: () => hostGuardOn(timerSetting),
+          thresholds: () => thresholdsFromEnv(timerSetting),
           tempDirs: async () => {
             const running = await board.list({ status: "running" });
             const dirs = new Map<string, string[]>([[tmpdir(), []]]);
@@ -901,10 +953,15 @@ export function createApp(
     // A dirty PR is brought up to date with main (card 10).
     onDirty: (card) => mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d) => onConflictGaveUp(c, r, d) }, card),
   });
-  if (opts.prWatch) {
-    const tick = () => void prWatcher.tick().catch((e) => console.error(`pr watcher: ${(e as Error).message}`));
-    setInterval(tick, PR_WATCH_INTERVAL_MS).unref?.();
-  }
+  timers.prWatch = restartable(
+    everyInterval(() => void prWatcher.tick().catch((e) => console.error(`pr watcher: ${(e as Error).message}`))),
+    PR_WATCH_INTERVAL_MS,
+    "prWatch",
+    timerSource,
+  );
+  // Digests and the executor's flush run on the real server only: a
+  // start-up signal, not the live `prWatch` setting (tests leave it off).
+  const serverTimers = opts.backgroundTimers === true;
   // The executor (docs/SDD-coordinator.md §4.3): what the gate allows is
   // done by a performer per kind. Channel, chat and tracker performers
   // come with their adapters (cards 17, 18).
@@ -1006,7 +1063,7 @@ export function createApp(
                 const results: string[] = [];
                 // Plans start unless held (§4.14): each card waits a few
                 // minutes, shown in the coordinator window with Hold.
-                const startsAt = planStartsAt(new Date(), planHoldMinutes());
+                const startsAt = planStartsAt(new Date(), planHoldMinutes(timerSetting));
                 for (const c of out.cards) {
                   const r = await executor!.execute({ kind: "card.start", workstreamId: a.workstreamId, ...(a.projectId ? { projectId: a.projectId } : {}), payload: { card: { title: c.title, body: c.body, labels: plannedLabels(c.labels), ...(project ? { repo: project.path } : {}), ...(c.key ? { key: c.key } : {}), ...(c.files ? { files: c.files } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor } : {}), ...(c.tier ? { review: { tier: c.tier } } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
                   results.push(`${c.key ?? c.title}: ${r.status}`);
@@ -1033,7 +1090,7 @@ export function createApp(
                   said.push(`answer: ${r.status}`);
                 }
                 const project = a.projectId ? (await projects.list()).find((x) => x.id === a.projectId) : undefined;
-                const startsAt = planStartsAt(new Date(), planHoldMinutes());
+                const startsAt = planStartsAt(new Date(), planHoldMinutes(timerSetting));
                 for (const f of out.followUps) {
                   const r = await executor!.execute({ kind: "card.start", ...where, payload: { card: { title: f.title, body: f.body, labels: plannedLabels(undefined), ...(project ? { repo: project.path } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
                   said.push(`follow-up "${f.title}": ${r.status}`);
@@ -1073,28 +1130,25 @@ export function createApp(
           },
         })
       : undefined;
-  if (channelOutbox && opts.prWatch) {
-    const every = Number(process.env.WISSEL_CHANNEL_INTERVAL_MS ?? 15 * 60_000);
+  if (channelOutbox) {
+    // Posting and reading follow `channelIntervalMs` and `channelReadMs`
+    // (0 is off) live, whatever the PR watcher's switch says.
     const post = () => void flushChannel(channelOutbox, channelAdapterFor).catch((e) => console.error(`channel: ${(e as Error).message}`));
-    if (every > 0) setInterval(post, every).unref?.();
+    timers.channelPost = restartable(everyInterval(post), "channelIntervalMs", undefined, timerSource);
     // Reading the channel costs a scribe run per workstream each time, so
-    // it is off unless an interval is set.
-    const readEvery = Number(process.env.WISSEL_CHANNEL_READ_MS ?? 0);
-    if (readEvery > 0) {
-      // The cursor is kept, so a restart (or an import, §7) picks up
-      // where reading stopped.
-      const read = async () => {
-        for (const ws of workstreams?.list() ?? []) {
-          const a = channelAdapterFor(ws.id);
-          if (!a) continue;
-          const got = await a.adapter.read(a.target, dutyStore?.setting(`channelCursor:${ws.id}`)).catch((e) => (console.error(`channel: reading ${ws.name}: ${(e as Error).message}`), undefined));
-          if (!got) continue;
-          if (got.cursor) dutyStore?.setSetting(`channelCursor:${ws.id}`, got.cursor);
-          for (const entry of got.entries) dispatcher?.push({ id: `channel:${ws.id}:${entry.entryId}`, source: "channel", kind: "channel.entry", workstreamId: ws.id, payload: entry });
-        }
-      };
-      setInterval(() => void read(), readEvery).unref?.();
-    }
+    // it is off unless an interval is set. The cursor is kept, so a
+    // restart (or an import, §7) picks up where reading stopped.
+    const read = async () => {
+      for (const ws of workstreams?.list() ?? []) {
+        const a = channelAdapterFor(ws.id);
+        if (!a) continue;
+        const got = await a.adapter.read(a.target, dutyStore?.setting(`channelCursor:${ws.id}`)).catch((e) => (console.error(`channel: reading ${ws.name}: ${(e as Error).message}`), undefined));
+        if (!got) continue;
+        if (got.cursor) dutyStore?.setSetting(`channelCursor:${ws.id}`, got.cursor);
+        for (const entry of got.entries) dispatcher?.push({ id: `channel:${ws.id}:${entry.entryId}`, source: "channel", kind: "channel.entry", workstreamId: ws.id, payload: entry });
+      }
+    };
+    timers.channelRead = restartable(everyInterval(() => void read()), "channelReadMs", undefined, timerSource);
   }
   // A passing review's carry-forward (§4.6) to the workstream's ticket,
   // through the gate and the tracker's ticket.comment, which refuses
@@ -1159,7 +1213,7 @@ export function createApp(
     if (ws.channel) return executor.execute({ ...base, kind: "channel.post", target: { channel: ws.channel.target }, payload: { message: { kind: "status", text: text.slice(0, 2000) } } });
     return undefined;
   };
-  if (digestRuns && workstreams && opts.prWatch) {
+  if (digestRuns && workstreams && serverTimers) {
     const since = new Date();
     const tick = async () => {
       const now = new Date();
@@ -1171,15 +1225,16 @@ export function createApp(
     };
     setInterval(() => void tick().catch((e) => console.error(`digest: ${(e as Error).message}`)), 60_000).unref?.();
   }
-  if (executor && opts.prWatch) {
+  if (executor && serverTimers) {
     const flush = () => void executor.flush().catch((e) => console.error(`executor: ${(e as Error).message}`));
     setInterval(flush, EXECUTOR_FLUSH_MS).unref?.();
   }
   if (hostGuard && !opts.hostGuard) {
+    // Reads the host every 30 s while the `hostGuard` setting is on, and
+    // once as soon as it is turned on.
     const guard = hostGuard;
     const tick = () => void guard.refresh().catch((e) => console.error(`host guard: ${(e as Error).message}`));
-    tick();
-    setInterval(tick, HOST_GUARD_INTERVAL_MS).unref?.();
+    timers.hostGuard = restartable(everyInterval(tick, { now: true }), HOST_GUARD_INTERVAL_MS, "hostGuard", timerSource);
   }
   const needsYouOpts: NeedsYouOptions = {
     ownerTaskFor: (cardId) => ownerTasks?.byCard(cardId),
@@ -1245,7 +1300,7 @@ export function createApp(
     projects,
     harnesses: opts.conciergeHarnesses ?? harnesses,
     conversations,
-    executor: opts.conciergeExecutor ?? new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory: opts.injectMemory }),
+    executor: opts.conciergeExecutor ?? new ReadOnlyExecutor({ memoryPath: opts.memoryPath, injectMemory }),
     telemetry,
     homeDir: opts.conciergeHomeDir,
     ...(opts.conciergeNow ? { now: opts.conciergeNow } : {}),
@@ -1389,33 +1444,49 @@ export function createApp(
   // Uses the same manualExecutors pool and orchestrator.runNow path a
   // human's board "Run now" click already uses, so a curation run is
   // never a separate execution mechanism to keep in sync.
-  if (opts.memoryCurationEnabled && telemetry) {
-    startMemoryScheduler({
-      board: board as Board,
-      orchestrator,
-      executors: manualExecutors,
-      telemetryPath: telemetry.filePath,
-      intervalHours: opts.memoryIntervalHours,
-      memoryPath: opts.memoryPath,
-    });
+  // Each scheduler below is restartable (§4.3): its switch and interval
+  // hours follow Settings live.
+  if (telemetry) {
+    timers.memoryCuration = restartable(
+      {
+        start: (intervalHours) =>
+          startMemoryScheduler({
+            board: board as Board,
+            orchestrator,
+            executors: manualExecutors,
+            telemetryPath: telemetry.filePath,
+            intervalHours,
+            memoryPath: opts.memoryPath,
+          }).stop,
+      },
+      "memoryIntervalHours",
+      "memoryCuration",
+      timerSource,
+    );
   }
 
   // Off by default (WISSEL_AUTO_ARCHIVE) — see
   // src/core/archive-scheduler.ts and docs/SDD-task-archiving.md §3.3.
   // No telemetry dependency, unlike memory curation above: due-ness is
   // read straight off TaskCard.doneAt via board.list().
-  if (opts.autoArchiveEnabled) {
-    startArchiveScheduler({ board: board as Board, checkIntervalHours: opts.archiveCheckIntervalHours });
-  }
+  timers.autoArchive = restartable(
+    { start: (checkIntervalHours) => startArchiveScheduler({ board: board as Board, checkIntervalHours }).stop },
+    "archiveCheckIntervalHours",
+    "autoArchive",
+    timerSource,
+  );
 
   // Off by default (WISSEL_MODEL_REFRESH) — see
   // src/core/model-refresh-scheduler.ts and docs/SDD-model-selection.md
   // §8. Refreshes every harness's known model list into
   // ~/.wissel/models-cache.json (static re-copy for claude-cli/codex-cli,
   // a live client.models.list() call for anthropic-api).
-  if (opts.modelRefreshEnabled) {
-    startModelRefreshScheduler({ harnesses, cachePath: modelsCachePath, intervalHours: opts.modelRefreshIntervalHours });
-  }
+  timers.modelRefresh = restartable(
+    { start: (intervalHours) => startModelRefreshScheduler({ harnesses, cachePath: modelsCachePath, intervalHours }).stop },
+    "modelRefreshIntervalHours",
+    "modelRefresh",
+    timerSource,
+  );
 
   // Off by default (WISSEL_MERGE_HEALTH) — see
   // src/core/merge-health-scheduler.ts and
@@ -1424,14 +1495,21 @@ export function createApp(
   // auto-resolution — `GET /merge-health` below reads `getLast()`
   // directly, so it stays [] (not an error) whenever this is off.
   let mergeHealthScheduler: ReturnType<typeof startMergeHealthScheduler> | undefined;
-  if (opts.mergeHealthEnabled) {
-    mergeHealthScheduler = startMergeHealthScheduler({
-      board: board as Board,
-      projects,
-      runner: commandRunner,
-      checkIntervalHours: opts.mergeHealthIntervalHours,
-    });
-  }
+  timers.mergeHealth = restartable(
+    {
+      start: (checkIntervalHours) => {
+        const s = startMergeHealthScheduler({ board: board as Board, projects, runner: commandRunner, checkIntervalHours });
+        mergeHealthScheduler = s;
+        return () => {
+          s.stop();
+          if (mergeHealthScheduler === s) mergeHealthScheduler = undefined;
+        };
+      },
+    },
+    "mergeHealthIntervalHours",
+    "mergeHealth",
+    timerSource,
+  );
 
   // Always on in the real server (the bootstrap sets schedulesEnabled):
   // an enabled schedule fires at its time with no restart
@@ -1868,7 +1946,9 @@ export function createApp(
 
       // The host guard's last reading (docs/SDD-coordinator.md §4.12).
       if (url.pathname === "/admin/host-guard" && req.method === "GET") {
-        return json({ enabled: hostGuard !== undefined, holding: hostGuard?.holding() ?? null });
+        // A test's own guard is always on; the app's follows its setting.
+        const enabled = hostGuard !== undefined && (opts.hostGuard !== undefined || hostGuardOn(timerSetting));
+        return json({ enabled, holding: hostGuard?.holding() ?? null });
       }
 
       if (url.pathname === "/admin/restart-when-idle") {
@@ -2011,7 +2091,7 @@ export function createApp(
 
       if (url.pathname === "/memory" && req.method === "GET") {
         const content = await readMemoryLessons(opts.memoryPath ?? DEFAULT_MEMORY_PATH);
-        return json({ content, path: opts.memoryPath ?? DEFAULT_MEMORY_PATH, injected: opts.injectMemory ?? false });
+        return json({ content, path: opts.memoryPath ?? DEFAULT_MEMORY_PATH, injected: injectMemory() });
       }
 
       // Every past curation run, most recent first, each carrying the
@@ -3368,15 +3448,15 @@ if (import.meta.main) {
   // (WISSEL_TTS_URL, WISSEL_TTS_VOICE; docs/SDD-ai-news-podcast.md §3.7)
   // and Ask's speaches (WISSEL_STT_URL, WISSEL_STT_MODEL,
   // WISSEL_STT_LANGUAGE; docs/SDD-wissel-app.md §3.5) are read from it on
-  // each request.
+  // each request. Background jobs and coordinator timers (memory
+  // curation, auto-archive, model refresh, merge health, the PR watcher,
+  // channel post and read, owner comments, the host guard) are
+  // restartable in createApp: each follows its switch and interval live.
+  // Memory injection is read on each run, the plan hold on each plan, the
+  // host guard's thresholds on each reading.
   const instanceSettings = new InstanceSettings(board.db);
   setLiveFlags((key) => instanceSettings.get(key));
-
-  // Off by default: wissel learning from its own session history (see
-  // docs/SDD-memory-curator.md). WISSEL_MEMORY_INTERVAL_HOURS only
-  // matters once this is on.
-  const memoryCurationEnabled = ["1", "true"].includes(process.env.WISSEL_MEMORY_CURATION ?? "");
-  const memoryIntervalHours = process.env.WISSEL_MEMORY_INTERVAL_HOURS ? Number(process.env.WISSEL_MEMORY_INTERVAL_HOURS) : 24;
+  setLiveSettings((key) => instanceSettings.get(key));
   // Undefined (falls back to DEFAULT_MEMORY_PATH, "memory/lessons.md"
   // relative to cwd) unless overridden — exists specifically so a test
   // fixture (see playwright.config.ts) can point this somewhere
@@ -3385,39 +3465,13 @@ if (import.meta.main) {
   // project's own real, git-committed memory/lessons.md with test
   // fixture content.
   const memoryPath = process.env.WISSEL_MEMORY_PATH;
-  // Off by default: whether memoryPath's content is folded into every
-  // claude-cli/codex-cli agent prompt (see
-  // docs/SDD-memory-injection-toggle.md). Memory curation above keeps
-  // running either way — this only gates whether agents actually see
-  // the result.
-  const injectMemory = ["1", "true"].includes(process.env.WISSEL_MEMORY_INJECTION ?? "");
   // On by default: every claude-cli card run gets a Remote Control
   // session (see CreateAppOptions.remoteControl). The `remoteControl`
   // setting, read on each run; WISSEL_REMOTE_CONTROL=0/false turns it off.
   const remoteControl = () => instanceSettings.get("remoteControl");
 
-  // Off by default: task cards auto-archiving 24h after they land on
-  // `done` (see docs/SDD-task-archiving.md). WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS
-  // only matters once this is on — the 24h threshold itself is fixed,
-  // not configurable (§3.3).
-  const autoArchiveEnabled = ["1", "true"].includes(process.env.WISSEL_AUTO_ARCHIVE ?? "");
-  const archiveCheckIntervalHours = process.env.WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS ? Number(process.env.WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS) : 1;
-
-  // Off by default: the model catalog (which model ids are valid to pick
-  // per harness) refreshing itself daily into ~/.wissel/models-cache.json
-  // (see docs/SDD-model-selection.md §8). WISSEL_MODEL_REFRESH_INTERVAL_HOURS
-  // and WISSEL_MODELS_CACHE_PATH only matter once this is on.
-  const modelRefreshEnabled = ["1", "true"].includes(process.env.WISSEL_MODEL_REFRESH ?? "");
-  const modelRefreshIntervalHours = process.env.WISSEL_MODEL_REFRESH_INTERVAL_HOURS ? Number(process.env.WISSEL_MODEL_REFRESH_INTERVAL_HOURS) : 24;
+  // Where the model catalog refresh writes (start-up only, §2.2).
   const modelsCachePath = process.env.WISSEL_MODELS_CACHE_PATH;
-
-  // Off by default: detecting repos left mid-merge (a dangling
-  // `.git/MERGE_HEAD`) and surfacing them on the board — never
-  // auto-resolving them (see docs/SDD-crash-recovery.md §3.2/§4).
-  // WISSEL_MERGE_HEALTH_INTERVAL_HOURS only matters once this is on;
-  // default matches archive-scheduler's own default (1h).
-  const mergeHealthEnabled = ["1", "true"].includes(process.env.WISSEL_MERGE_HEALTH ?? "");
-  const mergeHealthIntervalHours = process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS ? Number(process.env.WISSEL_MERGE_HEALTH_INTERVAL_HOURS) : 1;
 
   // Where the step's MP3s go: start-up only (§2.2).
   const audioDir = process.env.WISSEL_AUDIO_DIR || undefined;
@@ -3451,28 +3505,19 @@ if (import.meta.main) {
             },
           }
         : {}),
-      prWatch: process.env.WISSEL_PR_WATCH !== "0",
       ...(chat ? { chat } : {}),
       hardLimits,
+      backgroundTimers: process.env.WISSEL_PR_WATCH !== "0",
       harnesses,
       harnessesPath,
       mcpServers,
       mcpServersPath,
       tickets,
-      memoryCurationEnabled,
-      memoryIntervalHours,
       memoryPath,
-      injectMemory,
       remoteControl,
       writeSandbox,
       writeSandboxDenyRead,
-      autoArchiveEnabled,
-      archiveCheckIntervalHours,
-      modelRefreshEnabled,
-      modelRefreshIntervalHours,
       modelsCachePath,
-      mergeHealthEnabled,
-      mergeHealthIntervalHours,
       instanceSettings,
       audioDir,
       schedulesEnabled: true,
@@ -3520,9 +3565,9 @@ if (import.meta.main) {
       : "no mcp-servers.yaml found — running with no MCP servers registered",
   );
   console.log(
-    memoryCurationEnabled
-      ? `memory curation scheduled every ${memoryIntervalHours}h (WISSEL_MEMORY_CURATION=1)`
-      : "memory curation not started — set WISSEL_MEMORY_CURATION=1 to let wissel learn from its own session history",
+    instanceSettings.get("memoryCuration")
+      ? `memory curation scheduled every ${instanceSettings.get("memoryIntervalHours")}h (Settings or WISSEL_MEMORY_CURATION)`
+      : "memory curation not started — turn it on in Setup > Settings (or WISSEL_MEMORY_CURATION=1) to let wissel learn from its own session history",
   );
   console.log(
     remoteControl()
@@ -3530,24 +3575,24 @@ if (import.meta.main) {
       : "remote control off: card runs are not visible in claude.ai/code (WISSEL_REMOTE_CONTROL=0)",
   );
   console.log(
-    injectMemory
-      ? "memory injection on: lessons are folded into every agent prompt (WISSEL_MEMORY_INJECTION=1)"
-      : "memory injection off: lessons are curated but not added to agent prompts (set WISSEL_MEMORY_INJECTION=1 to re-enable)",
+    instanceSettings.get("memoryInjection")
+      ? "memory injection on: lessons are folded into every agent prompt (Settings or WISSEL_MEMORY_INJECTION)"
+      : "memory injection off: lessons are curated but not added to agent prompts (turn it on in Setup > Settings, or WISSEL_MEMORY_INJECTION=1)",
   );
   console.log(
-    autoArchiveEnabled
-      ? `auto-archive checking every ${archiveCheckIntervalHours}h for done tasks 24h+ past doneAt (WISSEL_AUTO_ARCHIVE=1)`
-      : "auto-archive not started — set WISSEL_AUTO_ARCHIVE=1 to archive done tasks automatically after 24h",
+    instanceSettings.get("autoArchive")
+      ? `auto-archive checking every ${instanceSettings.get("archiveCheckIntervalHours")}h for done tasks 24h+ past doneAt (Settings or WISSEL_AUTO_ARCHIVE)`
+      : "auto-archive not started — turn it on in Setup > Settings (or WISSEL_AUTO_ARCHIVE=1) to archive done tasks automatically after 24h",
   );
   console.log(
-    modelRefreshEnabled
-      ? `model catalog refreshing every ${modelRefreshIntervalHours}h into ${modelsCachePath ?? join(homedir(), ".wissel", "models-cache.json")} (WISSEL_MODEL_REFRESH=1)`
-      : "model catalog refresh not started — set WISSEL_MODEL_REFRESH=1 to refresh known model lists daily",
+    instanceSettings.get("modelRefresh")
+      ? `model catalog refreshing every ${instanceSettings.get("modelRefreshIntervalHours")}h into ${modelsCachePath ?? join(homedir(), ".wissel", "models-cache.json")} (Settings or WISSEL_MODEL_REFRESH)`
+      : "model catalog refresh not started — turn it on in Setup > Settings (or WISSEL_MODEL_REFRESH=1) to refresh known model lists daily",
   );
   console.log(
-    mergeHealthEnabled
-      ? `merge-health checking every ${mergeHealthIntervalHours}h for repos left mid-merge (WISSEL_MERGE_HEALTH=1)`
-      : "merge-health checking not started — set WISSEL_MERGE_HEALTH=1 to surface repos left mid-merge on the board",
+    instanceSettings.get("mergeHealth")
+      ? `merge-health checking every ${instanceSettings.get("mergeHealthIntervalHours")}h for repos left mid-merge (Settings or WISSEL_MERGE_HEALTH)`
+      : "merge-health checking not started — turn it on in Setup > Settings (or WISSEL_MERGE_HEALTH=1) to surface repos left mid-merge on the board",
   );
   console.log(
     `pipeline audio: Kokoro TTS at ${instanceSettings.get("ttsUrl")} (voice ${instanceSettings.get("ttsVoice")}), MP3s in ${audioDir ?? defaultAudioDir()} (Settings or WISSEL_TTS_URL, WISSEL_TTS_VOICE; WISSEL_AUDIO_DIR)`,

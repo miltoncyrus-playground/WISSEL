@@ -34,8 +34,9 @@ export interface WriteExecutorOptions {
   /** Passed straight through to runClaude's option of the same name —
    *  see its own doc comment. Defaults to **false**; this executor never
    *  reads `process.env` itself, so the caller (src/api/server.ts) must
-   *  thread `WISSEL_MEMORY_INJECTION` through explicitly. */
-  injectMemory?: boolean;
+   *  thread the `memoryInjection` setting through explicitly. A function
+   *  is read on each run, so a change in Settings applies to the next. */
+  injectMemory?: boolean | (() => boolean);
   /** The live MCP server registry — see ReadOnlyExecutorOptions.mcpServers's
    *  own doc comment, identical contract. Undefined (the default) means
    *  no MCP grant on any agent routed through this executor can ever
@@ -125,7 +126,7 @@ export class WriteExecutor implements Executor {
   private homeDir?: string;
   private remoteControl?: boolean | (() => boolean);
   private memoryPath?: string;
-  private injectMemory?: boolean;
+  private injectMemory?: boolean | (() => boolean);
   private mcpServers?: McpServerPool;
   private onChunk?: (taskId: string, line: unknown) => void;
   private sandbox: SandboxStatus;
@@ -236,7 +237,7 @@ export class WriteExecutor implements Executor {
       sandbox: this.sandbox.state,
       addDir: task.extraAllowedDirs,
       memoryPath: this.memoryPath,
-      injectMemory: this.injectMemory,
+      injectMemory: typeof this.injectMemory === "function" ? this.injectMemory() : this.injectMemory,
       mcpAccess: task.mcpAccessOverride ?? agent.mcpAccess,
       mcpServers: this.mcpServers,
       // Only true for a human-approved MCP follow-up task (`task

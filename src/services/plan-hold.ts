@@ -9,11 +9,20 @@
 import type { Board } from "./board.ts";
 import { notBeforeRefusal } from "./board-actions.ts";
 import type { TaskCard } from "../core/types.ts";
+import { liveSettings, type SettingsGetter } from "../core/live-flags.ts";
 
 export const DEFAULT_PLAN_HOLD_MINUTES = 10;
 
-/** Minutes a planned card waits before it starts. 0 starts it at once. */
-export function planHoldMinutes(env: Record<string, string | undefined> = process.env): number {
+/** Minutes a planned card waits before it starts. 0 starts it at once.
+ *  Read when a plan is made (docs/SDD-settings-tab.md §4.3): from the
+ *  getter given, else the one the entrypoint registered (the
+ *  `planHoldMinutes` setting, which WISSEL_PLAN_HOLD_MINUTES still wins
+ *  over when set at start), else process.env. An env given reads only
+ *  that, for tests. */
+export function planHoldMinutes(source?: Record<string, string | undefined> | SettingsGetter): number {
+  const get = typeof source === "function" ? source : source === undefined ? liveSettings() : undefined;
+  if (get) return get("planHoldMinutes");
+  const env = (source as Record<string, string | undefined> | undefined) ?? process.env;
   const raw = env.WISSEL_PLAN_HOLD_MINUTES?.trim();
   if (!raw) return DEFAULT_PLAN_HOLD_MINUTES;
   const n = Number(raw);
