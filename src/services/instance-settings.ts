@@ -29,6 +29,8 @@ export interface SettingView {
   help: string;
   env: string;
   applies: string;
+  /** The control the tab draws for it. */
+  control: SettingControl;
   value: unknown;
   default: unknown;
   source: SettingSource;
@@ -39,6 +41,16 @@ export interface SettingView {
   /** Who stored the value, and when, when it comes from the table. */
   updatedAt?: string;
   updatedBy?: string;
+}
+
+export type SettingControl = "switch" | "number" | "text";
+
+/** A switch for a boolean, a number box for a number (or an empty-able
+ *  number, which its validator takes 1 for), text for the rest. */
+export function settingControl(def: { default: unknown; validate(v: unknown): { ok: boolean } }): SettingControl {
+  if (typeof def.default === "boolean") return "switch";
+  if (typeof def.default === "number" || (def.default === null && def.validate(1).ok)) return "number";
+  return "text";
 }
 
 export type SetOutcome<T = unknown> = { ok: true; value: T; changed: boolean } | { ok: false; status: 400 | 404 | 409; error: string };
@@ -95,6 +107,7 @@ export class InstanceSettings {
         help: def.help,
         env: def.env,
         applies: def.applies,
+        control: settingControl(def),
         value: r.value,
         default: def.default,
         source: r.source,

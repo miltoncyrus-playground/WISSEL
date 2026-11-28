@@ -67,6 +67,8 @@ const BOARD_HTML_DEFAULT_SPECS: string[] = [
   "board-user-mode.spec.ts",
   // Setup > Members and Audit (board-members.js) live in board.html.
   "members.spec.ts",
+  // Setup > Settings' board settings (board-settings.js) live in board.html.
+  "settings.spec.ts",
 ];
 
 /** board.html itself (not its JS modules) also carries the header link
@@ -203,6 +205,18 @@ export const FILE_RULES: FileRule[] = [
       "board-schedules.js/.d.ts is the Schedules panel, the schedule editor's picker and New task's Repeat (schedules.spec.ts), and since docs/SDD-schedules.md §4 also the Start at chip buildKanbanCard draws on every board card (startsChipText), so every spec that finds a card on /board depends on it: the same set as a non-theme board.html change.",
     match: (p) => p === "src/api/public/board-schedules.js" || p === "src/api/public/board-schedules.d.ts",
     resolve: () => BOARD_HTML_DEFAULT_SPECS,
+  },
+  {
+    description:
+      "board-settings.js/.d.ts is only Setup > Settings' board settings (docs/SDD-settings-tab.md §4.5). Verified (grep): initSettingsPage and loadSettingsPage are called only by board.html's setup/settings route, and only settings.spec.ts drives #settingsGroups.",
+    match: (p) => p === "src/api/public/board-settings.js" || p === "src/api/public/board-settings.d.ts",
+    resolve: () => ["settings.spec.ts"],
+  },
+  {
+    description:
+      "instance-settings.ts (the registry and the store) is GET /settings' and POST/DELETE /settings/:key's body, but also every live setting's getter (the orchestrator, the timers, audio), so as shared as server.ts: the full suite.",
+    match: (p) => p === "src/core/instance-settings.ts" || p === "src/services/instance-settings.ts",
+    resolve: () => "ALL",
   },
   {
     description:

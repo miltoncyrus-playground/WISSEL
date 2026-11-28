@@ -24,6 +24,7 @@ const ALL_SPECS = [
   "pipelines.spec.ts",
   "projects.spec.ts",
   "schedules.spec.ts",
+  "settings.spec.ts",
   "theme.spec.ts",
   "voice.spec.ts",
   "you.spec.ts",
@@ -148,9 +149,21 @@ describe("resolveAffectedSpecs", () => {
       "pipelines.spec.ts",
       "projects.spec.ts",
       "schedules.spec.ts",
+      "settings.spec.ts",
       "theme.spec.ts",
     ]);
     expect(result.fullSuite).toBe(false);
+  });
+
+  test("board-settings.js (Setup > Settings' board settings) resolves to settings.spec.ts only; the settings registry and store run the full suite", () => {
+    for (const path of ["src/api/public/board-settings.js", "src/api/public/board-settings.d.ts"]) {
+      const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
+      expect(result.specs).toEqual(["settings.spec.ts"]);
+      expect(result.fullSuite).toBe(false);
+    }
+    for (const path of ["src/core/instance-settings.ts", "src/services/instance-settings.ts"]) {
+      expect(resolveAffectedSpecs([{ path }], ALL_SPECS).fullSuite).toBe(true);
+    }
   });
 
   test("board-new.js (the + New drawer's card search) resolves to new-task.spec.ts only", () => {
@@ -184,6 +197,7 @@ describe("resolveAffectedSpecs", () => {
         "pipelines.spec.ts",
         "projects.spec.ts",
         "schedules.spec.ts",
+        "settings.spec.ts",
         "theme.spec.ts",
       ]);
       expect(result.fullSuite).toBe(false);
