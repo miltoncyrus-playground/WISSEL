@@ -30,8 +30,9 @@ export interface ReadOnlyExecutorOptions {
   /** Passed straight through to runClaude's option of the same name —
    *  see its own doc comment. Defaults to **false**; this executor never
    *  reads `process.env` itself, so the caller (src/api/server.ts) must
-   *  thread `WISSEL_MEMORY_INJECTION` through explicitly. */
-  injectMemory?: boolean;
+   *  thread the `memoryInjection` setting through explicitly. A function
+   *  is read on each run, so a change in Settings applies to the next. */
+  injectMemory?: boolean | (() => boolean);
   /** The live MCP server registry — passed straight through to
    *  runClaude, which resolves it against whatever `agent.mcpAccess`
    *  declares (see RunClaudeOptions.mcpServers's own doc comment).
@@ -75,7 +76,7 @@ export class ReadOnlyExecutor implements Executor {
   private runner: CommandRunner;
   private model?: string;
   private memoryPath?: string;
-  private injectMemory?: boolean;
+  private injectMemory?: boolean | (() => boolean);
   private mcpServers?: McpServerPool;
   private onChunk?: (taskId: string, line: unknown) => void;
   private homeDir?: string;
@@ -124,7 +125,7 @@ export class ReadOnlyExecutor implements Executor {
       allowedTools: agent.toolAccess.includes("web") ? [...WEB_ALLOWED_TOOLS] : undefined,
       env: harness?.env,
       memoryPath: this.memoryPath,
-      injectMemory: this.injectMemory,
+      injectMemory: typeof this.injectMemory === "function" ? this.injectMemory() : this.injectMemory,
       mcpAccess: task.mcpAccessOverride ?? agent.mcpAccess,
       mcpServers: this.mcpServers,
       // Only true for a human-approved MCP follow-up task (`task

@@ -15,6 +15,7 @@
 import { readdirSync, readFileSync, statfsSync, lstatSync } from "node:fs";
 import { availableParallelism, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
+import { liveSettings, type SettingsGetter } from "../core/live-flags.ts";
 
 export interface HostThresholds {
   /** Hold when the 1-minute load is at or above this many per core. */
@@ -29,8 +30,38 @@ export interface HostThresholds {
 
 export const DEFAULT_THRESHOLDS: HostThresholds = { loadPerCore: 3, minMemoryFreePct: 20, minDiskFreeGb: 30, minTempFreeGb: 2 };
 
-/** Thresholds from WISSEL_HOST_GUARD_* (a bad value keeps the default). */
-export function thresholdsFromEnv(env: Record<string, string | undefined>): HostThresholds {
+type Env = Record<string, string | undefined>;
+
+/** The getter given, else the registered one when nothing is given. */
+function getterFor(source: Env | SettingsGetter | undefined): SettingsGetter | undefined {
+  return typeof source === "function" ? source : source === undefined ? liveSettings() : undefined;
+}
+
+/** Whether the guard is on (docs/SDD-settings-tab.md §4.3): the `hostGuard`
+ *  setting from the getter given or registered (WISSEL_HOST_GUARD still
+ *  wins when set at start), else WISSEL_HOST_GUARD=1 in the env given or
+ *  process.env. */
+export function hostGuardOn(source?: Env | SettingsGetter): boolean {
+  const get = getterFor(source);
+  if (get) return get("hostGuard");
+  return ((source as Env | undefined) ?? process.env).WISSEL_HOST_GUARD === "1";
+}
+
+/** Thresholds from WISSEL_HOST_GUARD_* (a bad value keeps the default).
+ *  Given a getter, or with none given and one registered, reads the four
+ *  host guard settings instead, at each reading. An env given reads only
+ *  that, for tests and `bun run host:check`. */
+export function thresholdsFromEnv(source?: Env | SettingsGetter): HostThresholds {
+  const get = getterFor(source);
+  if (get) {
+    return {
+      loadPerCore: get("hostGuardLoadPerCore"),
+      minMemoryFreePct: get("hostGuardMinMemoryPct"),
+      minDiskFreeGb: get("hostGuardMinDiskGb"),
+      minTempFreeGb: get("hostGuardMinTempGb"),
+    };
+  }
+  const env = (source as Env | undefined) ?? process.env;
   const num = (name: string, fallback: number) => {
     const v = Number(env[name]);
     return env[name] !== undefined && Number.isFinite(v) && v >= 0 ? v : fallback;
@@ -134,7 +165,11 @@ export interface GuardDeps {
   worktreesDisk?: string;
   /** Each project's temp directory, with the titles of its running cards. */
   tempDirs: () => Promise<{ path: string; runningCards: string[] }[]>;
-  thresholds?: HostThresholds;
+  /** Fixed, or read at each reading (Settings, §4.3). */
+  thresholds?: HostThresholds | (() => HostThresholds);
+  /** The guard's switch, read at each reading and each `holding()`; off
+   *  holds nothing. Unset is on. */
+  enabled?: () => boolean;
   read?: (worktreesDisk: string, tempDirs: string[]) => HostReading;
   /** Raises the owner task, once per episode (none open from the guard). */
   raise: (title: string, why: string, steps: string[]) => Promise<void>;
@@ -150,16 +185,22 @@ export class HostGuard {
 
   /** Why new cards must wait, or undefined. */
   holding(): string | undefined {
+    if (this.deps.enabled && !this.deps.enabled()) return undefined;
     return this.problems.length > 0 ? `the host guard is holding new cards: ${this.problems.join("; ")}` : undefined;
   }
 
   /** Reads the host and updates the hold. Raises the owner task when the
-   *  host goes from healthy to short. */
+   *  host goes from healthy to short. Switched off, it reads nothing and
+   *  forgets what it held, so turning it on again starts afresh. */
   async refresh(): Promise<string[]> {
+    if (this.deps.enabled && !this.deps.enabled()) {
+      this.problems = [];
+      return [];
+    }
     const temps = await this.deps.tempDirs();
     const disk = this.deps.worktreesDisk ?? join(homedir(), ".wissel");
     const reading = (this.deps.read ?? readHost)(disk, temps.map((t) => t.path));
-    const t = this.deps.thresholds ?? DEFAULT_THRESHOLDS;
+    const t = (typeof this.deps.thresholds === "function" ? this.deps.thresholds() : this.deps.thresholds) ?? DEFAULT_THRESHOLDS;
     const problems = hostProblems(reading, t);
     const wasHealthy = this.problems.length === 0;
     this.problems = problems;
