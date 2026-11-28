@@ -51,9 +51,10 @@ export interface ReadOnlyExecutorOptions {
   homeDir?: string;
   /** Passed straight through to runClaude's option of the same name —
    *  see its own doc comment. Off unless the caller (src/api/server.ts,
-   *  from WISSEL_REMOTE_CONTROL) turns it on; Ask's own executor never
-   *  does. */
-  remoteControl?: boolean;
+   *  from the `remoteControl` setting) turns it on; Ask's own executor
+   *  never does. A function is read on each run
+   *  (docs/SDD-settings-tab.md §4.3). */
+  remoteControl?: boolean | (() => boolean);
 }
 
 /**
@@ -78,7 +79,7 @@ export class ReadOnlyExecutor implements Executor {
   private mcpServers?: McpServerPool;
   private onChunk?: (taskId: string, line: unknown) => void;
   private homeDir?: string;
-  private remoteControl?: boolean;
+  private remoteControl?: boolean | (() => boolean);
 
   constructor(opts: ReadOnlyExecutorOptions = {}) {
     this.runner = opts.runner ?? runViaBun;
@@ -134,7 +135,7 @@ export class ReadOnlyExecutor implements Executor {
       mcpAccessPreApproved: task.mcpAccessOverride !== undefined,
       onChunk: this.onChunk ? (line: unknown) => this.onChunk!(task.id, line) : undefined,
       homeDir: this.homeDir,
-      remoteControl: this.remoteControl,
+      remoteControl: typeof this.remoteControl === "function" ? this.remoteControl() : this.remoteControl,
     });
     return harness ? { ...result, harnessId: harness.id } : result;
   }

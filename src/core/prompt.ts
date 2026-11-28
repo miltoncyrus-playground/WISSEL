@@ -1,3 +1,4 @@
+import { liveFlag } from "./live-flags.ts";
 import type { AgentDef, TaskCard } from "./types.ts";
 import { renderVerificationContract, type Verification } from "./verification.ts";
 
@@ -62,9 +63,15 @@ export interface BuildAgentPromptOptions {
   parallelHint?: boolean;
 }
 
-/** Whether `WISSEL_PARALLEL_HINT` asks for the hint: off unless `1`/`true`/`on`. */
-export function parallelHintOn(env: Record<string, string | undefined> = process.env): boolean {
-  return ["1", "true", "on"].includes((env.WISSEL_PARALLEL_HINT ?? "").trim().toLowerCase());
+/** Whether `WISSEL_PARALLEL_HINT` asks for the hint: off unless `1`/`true`/`on`.
+ *  With no `env`, the live `parallelHint` setting (src/core/live-flags.ts)
+ *  when the board registered one, else process.env. */
+export function parallelHintOn(env?: Record<string, string | undefined>): boolean {
+  if (!env) {
+    const live = liveFlag("parallelHint");
+    if (live !== undefined) return live;
+  }
+  return ["1", "true", "on"].includes(((env ?? process.env).WISSEL_PARALLEL_HINT ?? "").trim().toLowerCase());
 }
 
 /** Measured on 58 runs: 53 to 78 `Read` calls and up to 40 `Bash` calls,
