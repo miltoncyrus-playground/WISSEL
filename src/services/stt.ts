@@ -48,13 +48,22 @@ export interface Transcript {
   transcribeSeconds: number;
 }
 
+/** A fixed value, or a getter read at the start of each request, so a
+ *  change in Settings (docs/SDD-settings-tab.md §4.3) is used by the
+ *  next voice note with no restart. */
+export type Live<T> = T | (() => T);
+
+function read<T>(v: Live<T>): T {
+  return typeof v === "function" ? (v as () => T)() : v;
+}
+
 export interface SttClientOptions {
-  /** speaches base URL (`WISSEL_STT_URL`). */
-  baseUrl?: string;
-  /** Whisper model id (`WISSEL_STT_MODEL`). */
-  model?: string;
-  /** ISO 639-1 code (`WISSEL_STT_LANGUAGE`); unset lets Whisper detect it. */
-  language?: string;
+  /** speaches base URL (`sttUrl`, `WISSEL_STT_URL`). */
+  baseUrl?: Live<string | undefined>;
+  /** Whisper model id (`sttModel`, `WISSEL_STT_MODEL`). */
+  model?: Live<string | undefined>;
+  /** ISO 639-1 code (`sttLanguage`, `WISSEL_STT_LANGUAGE`); unset lets Whisper detect it. */
+  language?: Live<string | null | undefined>;
   timeoutMs?: number;
   healthTimeoutMs?: number;
 }
@@ -112,33 +121,44 @@ function snippet(text: string): string {
 }
 
 export class SttClient {
-  readonly baseUrl: string;
-  readonly model: string;
-  private language: string | undefined;
+  private readonly opts: Pick<SttClientOptions, "baseUrl" | "model" | "language">;
   private timeoutMs: number;
   private healthTimeoutMs: number;
 
   constructor(opts: SttClientOptions = {}) {
-    this.baseUrl = (opts.baseUrl || DEFAULT_STT_URL).replace(/\/+$/, "");
-    this.model = opts.model || DEFAULT_STT_MODEL;
-    this.language = opts.language || undefined;
+    this.opts = { baseUrl: opts.baseUrl, model: opts.model, language: opts.language };
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_STT_TIMEOUT_MS;
     this.healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
   }
 
+  /** The speaches URL the next request goes to. */
+  get baseUrl(): string {
+    return (read(this.opts.baseUrl) || DEFAULT_STT_URL).replace(/\/+$/, "");
+  }
+
+  /** The Whisper model the next request asks for. */
+  get model(): string {
+    return read(this.opts.model) || DEFAULT_STT_MODEL;
+  }
+
+  /** The language the next request names, or undefined to detect it. */
+  get language(): string | undefined {
+    return read(this.opts.language) || undefined;
+  }
+
   /** null when speaches answers /health with a 2xx, else why not. One
    *  try: Milton is waiting on the answer. */
-  async checkHealth(): Promise<string | null> {
+  async checkHealth(baseUrl = this.baseUrl): Promise<string | null> {
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}/health`, { signal: AbortSignal.timeout(this.healthTimeoutMs) });
+      res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(this.healthTimeoutMs) });
     } catch (e) {
       const err = e as Error;
       const why = err.name === "TimeoutError" ? `no answer within ${formatSeconds(this.healthTimeoutMs)}` : err.message;
-      return `Speech to text isn't reachable at ${this.baseUrl} (${why}). Is the speaches container running?`;
+      return `Speech to text isn't reachable at ${baseUrl} (${why}). Is the speaches container running?`;
     }
     const text = await res.text().catch(() => "");
-    if (!res.ok) return `Speech to text health check at ${this.baseUrl}/health returned HTTP ${res.status}: ${snippet(text) || "no body"}`;
+    if (!res.ok) return `Speech to text health check at ${baseUrl}/health returned HTTP ${res.status}: ${snippet(text) || "no body"}`;
     return null;
   }
 
@@ -148,14 +168,20 @@ export class SttClient {
     if (audio.size > MAX_VOICE_BYTES) throw new SttError(`The voice note is ${(audio.size / 1024 / 1024).toFixed(1)} MB; the limit is 10 MB.`, 413);
     if (!isAudioType(audio.type)) throw new SttError(`That file is ${audio.type.split(";")[0]}, not audio.`, 415);
 
-    const health = await this.checkHealth();
+    // Read once per request: a change in Settings mid-request waits for
+    // the next note, so one note never mixes two URLs or models.
+    const baseUrl = this.baseUrl;
+    const model = this.model;
+    const language = this.language;
+
+    const health = await this.checkHealth(baseUrl);
     if (health) throw new SttError(health, 503);
 
     const form = new FormData();
     form.append("file", audio, noteFileName(filename, audio.type));
-    form.append("model", this.model);
+    form.append("model", model);
     form.append("response_format", "verbose_json");
-    if (this.language) form.append("language", this.language);
+    if (language) form.append("language", language);
 
     const started = performance.now();
     const controller = new AbortController();
@@ -164,11 +190,11 @@ export class SttClient {
     let res: Response;
     try {
       // Bun's fetch has its own 300 s limit; ours is timeoutMs.
-      res = await fetch(`${this.baseUrl}/v1/audio/transcriptions`, { method: "POST", body: form, signal: controller.signal, timeout: false });
+      res = await fetch(`${baseUrl}/v1/audio/transcriptions`, { method: "POST", body: form, signal: controller.signal, timeout: false });
       body = await res.text();
     } catch (e) {
-      if (controller.signal.aborted) throw new SttError(`Speech to text at ${this.baseUrl} timed out after ${formatSeconds(this.timeoutMs)}.`, 504);
-      throw new SttError(`Speech to text at ${this.baseUrl} failed mid-request: ${(e as Error).message}`, 502);
+      if (controller.signal.aborted) throw new SttError(`Speech to text at ${baseUrl} timed out after ${formatSeconds(this.timeoutMs)}.`, 504);
+      throw new SttError(`Speech to text at ${baseUrl} failed mid-request: ${(e as Error).message}`, 502);
     } finally {
       clearTimeout(timer);
     }
@@ -176,20 +202,20 @@ export class SttClient {
 
     if (res.status === 404 && /model/i.test(body)) {
       throw new SttError(
-        `Speech to text at ${this.baseUrl} doesn't have model ${this.model}: ${snippet(body)}. Download it with: curl -X POST ${this.baseUrl}/v1/models/${this.model}`,
+        `Speech to text at ${baseUrl} doesn't have model ${model}: ${snippet(body)}. Download it with: curl -X POST ${baseUrl}/v1/models/${model}`,
         502,
       );
     }
-    if (!res.ok) throw new SttError(`Speech to text at ${this.baseUrl} returned HTTP ${res.status}: ${snippet(body) || "no body"}`, 502);
+    if (!res.ok) throw new SttError(`Speech to text at ${baseUrl} returned HTTP ${res.status}: ${snippet(body) || "no body"}`, 502);
 
     let parsed: { text?: unknown; duration?: unknown; language?: unknown };
     try {
       parsed = JSON.parse(body) as typeof parsed;
     } catch {
-      throw new SttError(`Speech to text at ${this.baseUrl} answered with something that isn't JSON: ${snippet(body) || "nothing"}`, 502);
+      throw new SttError(`Speech to text at ${baseUrl} answered with something that isn't JSON: ${snippet(body) || "nothing"}`, 502);
     }
     if (!parsed || typeof parsed.text !== "string") {
-      throw new SttError(`Speech to text at ${this.baseUrl} answered without a text field: ${snippet(body)}`, 502);
+      throw new SttError(`Speech to text at ${baseUrl} answered without a text field: ${snippet(body)}`, 502);
     }
 
     const durationSeconds = typeof parsed.duration === "number" && Number.isFinite(parsed.duration) ? parsed.duration : undefined;
@@ -205,7 +231,7 @@ export class SttClient {
       text,
       ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       ...(typeof parsed.language === "string" ? { language: parsed.language } : {}),
-      model: this.model,
+      model,
       transcribeSeconds,
     };
   }
