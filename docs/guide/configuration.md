@@ -1,64 +1,171 @@
 # Configuration
 
-## Environment variables
+## Settings and start-up variables
 
-Flags accept `1` or `true`; anything else is off.
+The board's behaviour switches live in **Setup > Settings**, where the
+owner changes them while the board runs. The variables that guard the
+front door, the protections and where things live stay as start-up
+environment variables. See `docs/SDD-settings-tab.md`.
+
+### How a setting gets its value
+
+Each setting in Setup > Settings takes its value from the first of:
+
+1. **Its `WISSEL_*` variable, if set when the board started.** The
+   variable still wins. The setting shows "set by `WISSEL_*` at start"
+   and is read-only on the page. The variable is read once at start, so
+   a running board never changes because its environment changed.
+2. **The value saved on the page** ("changed by <who> on <date>").
+3. **The default.**
+
+So a systemd unit with `Environment=WISSEL_*` lines keeps working as
+before. To hand a switch to the page, remove its line from the unit and
+restart once; from then on the page sets it, with no further restarts.
+
+Changing a setting needs `host.admin`. The page shows what will change
+(from, to, and when it applies) and waits for **Confirm**; **Cancel**
+changes nothing. Each change is recorded in the audit as a policy
+revision. **Use default** (`DELETE /settings/:key`, with the same
+confirm step) goes back to the default.
+The same calls are open to scripts: `GET /settings`,
+`POST /settings/:key {value}` (answers 409 with the confirm message
+until sent again with `"confirm": true`).
+
+When the variable is set, a flag that defaults to off turns on with
+exactly `1` or `true` (lower case); anything else is off, and the page
+then shows it locked off. Three flags differ:
+
+- `WISSEL_HOST_GUARD` turns on only with exactly `1`. `true` reads as off.
+- `WISSEL_REVIEW_GUARD` also accepts `on` and `yes`, in any case.
+- `WISSEL_PARALLEL_HINT` also accepts `on`, in any case.
+
+The switches that default to on are turned off like this:
+
+- `WISSEL_AUTO_MERGE`: `0`, `off`, `false` or `no`, in any case.
+- `WISSEL_REMOTE_CONTROL`: `0` or `false`, in any case.
+- `WISSEL_PR_WATCH` and `WISSEL_OWNER_COMMENTS`: only exactly `0`.
+
+"Applies" says when a change takes effect: the next sweep of the
+orchestrator, the next card run, the next result or verdict, the next
+request, or "timer restarts" (the job's timer is cleared and re-armed
+straight away; turning it off stops it, turning it on starts it).
+
+### Moved to Settings
+
+#### Running work
+
+| Setting key | Variable | Default | Applies | What it does |
+|---|---|---|---|---|
+| `orchestrator` | `WISSEL_ORCHESTRATOR` | off | next sweep | Route new cards automatically. Turning it off stops new routing; running cards finish. |
+| `executeWriteTier` | `WISSEL_EXECUTE_WRITE_TIER` | off | next sweep | Run write-tier agents locally in a worktree instead of handing them off. Only matters with `orchestrator` on. |
+| `maxConcurrentTasks` | `WISSEL_MAX_CONCURRENT_TASKS` | unlimited | next sweep | Cap on tasks the automatic sweep runs at once (1 or more; empty for no cap). Manual **Run** ignores it. |
+| `sweepSpendCeilingUsd` | `WISSEL_SWEEP_SPEND_CEILING_USD` | unlimited | next sweep | Stop the automatic sweep once recorded spend for the current UTC day reaches this (0 or more; empty for no ceiling). |
+| `autoChain` | `WISSEL_AUTO_CHAIN` | off | next sweep | Run only the review and rework loop on its own: a card in a review lineage (a review, or the rework a reviewer asked for) is routed and run, write tier included; every other card waits for a human **Run**. Ignored when `orchestrator` is on. `docs/SDD-auto-chain.md`. |
+| `autoMerge` | `WISSEL_AUTO_MERGE` | on | next verdict | Off stops an approved review from landing its card by itself (the reviewer agent's `autoMerge`): the card waits in `review` for a human **Merge**. As a variable, `0`, `off`, `false` or `no` turns it off. `docs/SDD-merge-target.md`. |
+| `reviewGuard` | `WISSEL_REVIEW_GUARD` | off | next result | Check what a write-tier card actually changed before handing it to the reviewer: a worktree with no changes goes straight to `review` for a human (no reviewer, so a report-only card can't loop on pushbacks), and a rework whose diff is identical to what the last review saw escalates instead of being reviewed again. Empty sandbox stub files don't count as changes. |
+| `parallelHint` | `WISSEL_PARALLEL_HINT` | off | next run | Add a paragraph to every claude-cli run's prompt asking for independent reads and checks in one turn and parallel read-only sub-agents. `docs/SDD-parallel-hint.md`. |
+| `remoteControl` | `WISSEL_REMOTE_CONTROL` | on | next run | Every claude-cli card run (board cards and pipeline steps, not Ask) gets a Remote Control session you can follow and steer from claude.ai/code or the Claude app. The live output shows the link. |
+
+#### Background jobs
+
+| Setting key | Variable | Default | Applies | What it does |
+|---|---|---|---|---|
+| `memoryCuration` | `WISSEL_MEMORY_CURATION` | off | timer restarts | Periodically distill session history into `memory/lessons.md`. |
+| `memoryIntervalHours` | `WISSEL_MEMORY_INTERVAL_HOURS` | 24 | timer restarts | How often curation checks if it's due. |
+| `memoryInjection` | `WISSEL_MEMORY_INJECTION` | off | next run | Add `memory/lessons.md` to every claude-cli/codex-cli prompt. Curation keeps running either way. |
+| `autoArchive` | `WISSEL_AUTO_ARCHIVE` | off | timer restarts | Archive `done` cards 24h after `doneAt`. |
+| `archiveCheckIntervalHours` | `WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS` | 1 | timer restarts | Auto-archive check interval. |
+| `modelRefresh` | `WISSEL_MODEL_REFRESH` | off | timer restarts | Refresh the model catalog (valid model ids per harness). |
+| `modelRefreshIntervalHours` | `WISSEL_MODEL_REFRESH_INTERVAL_HOURS` | 24 | timer restarts | Model catalog refresh interval. |
+| `mergeHealth` | `WISSEL_MERGE_HEALTH` | off | timer restarts | Detect repos left mid-merge (`.git/MERGE_HEAD`) and show a banner. Never auto-resolves. |
+| `mergeHealthIntervalHours` | `WISSEL_MERGE_HEALTH_INTERVAL_HOURS` | 1 | timer restarts | Merge-health check interval. |
+| `prWatch` | `WISSEL_PR_WATCH` | on | timer restarts | The PR watcher, which reads every delivered card's PR once a minute with `gh` (read-only). |
+| `hostGuard` | `WISSEL_HOST_GUARD` | off | next reading | The host guard: new cards are held while the host is short of room, and an owner task says why. |
+| `hostGuardLoadPerCore` | `WISSEL_HOST_GUARD_LOAD_PER_CORE` | 3 | next reading | Hold when the 1-minute load reaches this many per core. |
+| `hostGuardMinMemoryPct` | `WISSEL_HOST_GUARD_MIN_MEMORY_PCT` | 20 | next reading | Hold when less than this share of memory is available. |
+| `hostGuardMinDiskGb` | `WISSEL_HOST_GUARD_MIN_DISK_GB` | 30 | next reading | Hold when the disk under `~/.wissel` (worktrees) has less free than this. |
+| `hostGuardMinTempGb` | `WISSEL_HOST_GUARD_MIN_TEMP_GB` | 2 | next reading | Hold when a project's temp directory (its `env.TMPDIR`, else the system's) has less free than this. |
+
+#### Coordinator
+
+| Setting key | Variable | Default | Applies | What it does |
+|---|---|---|---|---|
+| `channelIntervalMs` | `WISSEL_CHANNEL_INTERVAL_MS` | `900000` (15 min) | timer restarts | How often each workstream's pending channel messages are posted, as one scribe run per workstream (60000 or more). `0` posts only on `POST /workstreams/:id/channel/flush`. |
+| `channelReadMs` | `WISSEL_CHANNEL_READ_MS` | `0` (off) | timer restarts | How often the channel is read back for other people's entries (one scribe run per workstream each time, 60000 or more); they land in the inbox as untrusted `channel.entry` events. |
+| `ownerComments` | `WISSEL_OWNER_COMMENTS` | on | next hourly check | The daily read of each workstream's `reviewDoc` for owner comments (checked hourly, one read-only scribe run per doc a day). |
+| `planHoldMinutes` | `WISSEL_PLAN_HOLD_MINUTES` | 10 | next plan | How long a plan's cards wait before they run, so the owner can hold them (0 to 1440). See [The coordinator](coordinator.md). |
+
+#### Audio and voice
+
+| Setting key | Variable | Default | Applies | What it does |
+|---|---|---|---|---|
+| `ttsUrl` | `WISSEL_TTS_URL` | `http://127.0.0.1:8880` | next request | Local Kokoro-FastAPI service the "Make audio" pipeline step calls. |
+| `ttsVoice` | `WISSEL_TTS_VOICE` | `af_heart` | next request | Kokoro voice for that step. |
+| `sttUrl` | `WISSEL_STT_URL` | `http://127.0.0.1:8000` | next request | Local speaches service (OpenAI-compatible speech to text) Ask's voice notes go to. |
+| `sttModel` | `WISSEL_STT_MODEL` | `Systran/faster-whisper-small` | next request | Whisper model speaches uses (`Systran/faster-whisper-base` if small is too slow). |
+| `sttLanguage` | `WISSEL_STT_LANGUAGE` | unset | next request | ISO 639-1 code for voice notes; unset lets Whisper detect it. |
+
+### Start-up only
+
+These are read once at start and cannot be changed from the page.
+Setup > Settings lists them read-only in its last panel, "Set at
+start-up", with each one's value at start. None of them holds a secret.
+Change them in the systemd unit (or the shell) and restart.
+
+#### The front door
+
+Authentication is configured at start, never from the database
+(`docs/SDD-identity-and-permissions.md` §4.2). Otherwise anyone who
+could change a setting could open the board or turn sign-in off.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `WISSEL_ORCHESTRATOR` | off | Route new cards automatically. |
-| `WISSEL_EXECUTE_WRITE_TIER` | off | Run write-tier agents locally in a worktree instead of handing them off. Only matters with `WISSEL_ORCHESTRATOR`. |
-| `WISSEL_MAX_CONCURRENT_TASKS` | unlimited | Cap on tasks the automatic sweep runs at once. Manual **Run** ignores it. |
-| `WISSEL_AUTO_CHAIN` | off | Run only the review and rework loop on its own: a card in a review lineage (a review, or the rework a reviewer asked for) is routed and run, write tier included; every other card waits for a human **Run**. Ignored when `WISSEL_ORCHESTRATOR` is on. `docs/SDD-auto-chain.md`. |
-| `WISSEL_PARALLEL_HINT` | off | `1` adds a paragraph to every claude-cli run's prompt asking for independent reads and checks in one turn and parallel read-only sub-agents. See `docs/SDD-parallel-hint.md`. |
-| `WISSEL_AUTO_MERGE` | on | `0`, `off`, `false` or `no` stops an approved review from landing its card by itself (the reviewer agent's `autoMerge`): the card waits in `review` for a human **Merge**. `docs/SDD-merge-target.md`. |
-| `WISSEL_INTEGRATIONS_PATH` | `integrations.yaml` | Where the ticket tracker config is read from. The env vars it names (`JIRA_EMAIL`, `JIRA_API_TOKEN` in the example) hold the credentials. See "Git and tickets". |
-| `WISSEL_REVIEW_GUARD` | off | `1` checks what a write-tier card actually changed before handing it to the reviewer: a worktree with no changes goes straight to `review` for a human (no reviewer, so a report-only card can't loop on pushbacks), and a rework whose diff is identical to what the last review saw escalates instead of being reviewed again. Empty sandbox stub files don't count as changes. |
-| `WISSEL_SWEEP_SPEND_CEILING_USD` | unlimited | Stop the automatic sweep once recorded spend for the current UTC day reaches this. |
-| `WISSEL_MEMORY_CURATION` | off | Periodically distill session history into `memory/lessons.md`. |
-| `WISSEL_MEMORY_INTERVAL_HOURS` | 24 | How often curation checks if it's due. |
-| `WISSEL_MEMORY_INJECTION` | off | Add `memory/lessons.md` to every claude-cli/codex-cli prompt. Curation keeps running either way. |
-| `WISSEL_REMOTE_CONTROL` | on | Every claude-cli card run (board cards and pipeline steps, not Ask) gets a Remote Control session you can follow and steer from claude.ai/code or the Claude app. The live output shows the link. `0` turns it off. |
-| `WISSEL_WRITE_SANDBOX` | on | Run write-tier Bash inside Claude Code's OS sandbox when the startup preflight finds it can start (see "One-time host setup" in [Getting started](getting-started.md)). `off` (or `0`/`false`) forces the allowlist mode. |
-| `WISSEL_MEMORY_PATH` | `memory/lessons.md` | Lessons file location. |
-| `WISSEL_AUTO_ARCHIVE` | off | Archive `done` cards 24h after `doneAt`. |
-| `WISSEL_ARCHIVE_CHECK_INTERVAL_HOURS` | 1 | Auto-archive check interval. |
-| `WISSEL_MODEL_REFRESH` | off | Refresh the model catalog (valid model ids per harness). |
-| `WISSEL_MODEL_REFRESH_INTERVAL_HOURS` | 24 | Model catalog refresh interval. |
-| `WISSEL_MODELS_CACHE_PATH` | `~/.wissel/models-cache.json` | Model catalog cache. |
-| `WISSEL_MERGE_HEALTH` | off | Detect repos left mid-merge (`.git/MERGE_HEAD`) and show a banner. Never auto-resolves. |
-| `WISSEL_MERGE_HEALTH_INTERVAL_HOURS` | 1 | Merge-health check interval. |
-| `WISSEL_PORT` | 8787 | HTTP port. |
 | `WISSEL_BIND` | `127.0.0.1` | Address the board listens on. Anything outside loopback refuses to start without `WISSEL_ALLOW_OPEN_BIND=1`. |
 | `WISSEL_ALLOW_OPEN_BIND` | off | Allow a non-loopback `WISSEL_BIND` without sign-in: start-up warns and raises an owner task. Not needed with `WISSEL_AUTH=tokens`. |
+| `WISSEL_PORT` | 8787 | HTTP port. |
 | `WISSEL_AUTH` | off (single owner) | `tokens` turns sign-in on: every request but health, version and the sign-in page needs a session or an API token (see [Sign-in and permissions](sign-in-and-permissions.md)). |
 | `WISSEL_PUBLIC_URL` | `http://localhost:<port>` | The board's address as people reach it: the base of the bootstrap link, and `https://` makes the session cookie `Secure`. |
-| `WISSEL_TOKEN` | unset | The CLI's API token when sign-in is on (sent as `Authorization: Bearer`). |
-| `WISSEL_HOST_GUARD` | off | `1` turns on the host guard: new cards are held while the host is short of room, and an owner task says why. |
-| `WISSEL_HOST_GUARD_LOAD_PER_CORE` | `3` | Hold when the 1-minute load reaches this many per core. |
-| `WISSEL_HOST_GUARD_MIN_MEMORY_PCT` | `20` | Hold when less than this share of memory is available. |
-| `WISSEL_HOST_GUARD_MIN_DISK_GB` | `30` | Hold when the disk under `~/.wissel` (worktrees) has less free than this. |
-| `WISSEL_HOST_GUARD_MIN_TEMP_GB` | `2` | Hold when a project's temp directory (its `env.TMPDIR`, else the system's) has less free than this. |
+
+#### Protections
+
+No board write may lift a hard limit or the sandbox
+(`docs/SDD-identity-and-permissions.md` §6), so these never move to the
+page.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `WISSEL_WRITE_SANDBOX` | on | Run write-tier Bash inside Claude Code's OS sandbox when the startup preflight finds it can start (see "One-time host setup" in [Getting started](getting-started.md)). `off` (or `0`/`false`) forces the allowlist mode. |
 | `WISSEL_HARD_LIMITS_PATH` | `hard-limits.yaml` | The coordinator's hard limits, read once at start: `production` (`accounts`, `clusters`, `hosts`, patterns with `*`) and `readOnlyRepos`. Missing means only the built-in limits. |
-| `WISSEL_CHANNEL_INTERVAL_MS` | `900000` (15 min) | How often each workstream's pending channel messages are posted, as one scribe run per workstream. `0` posts only on `POST /workstreams/:id/channel/flush`. |
-| `WISSEL_OWNER_COMMENTS` | on | `0` stops the daily read of each workstream's `reviewDoc` for owner comments (checked hourly, one read-only scribe run per doc a day). |
-| `WISSEL_CHANNEL_READ_MS` | `0` (off) | How often the channel is read back for other people's entries (one scribe run per workstream each time); they land in the inbox as untrusted `channel.entry` events. |
-| `WISSEL_PR_WATCH` | on | `0` stops the PR watcher, which reads every delivered card's PR once a minute with `gh` (read-only). |
-| `WISSEL_SUPERVISOR` | unset | `script` when `bun run serve:supervised` started Wissel (the script sets it). With it, or under systemd, `POST /admin/restart-when-idle` is allowed; with neither it is refused. |
-| `WISSEL_OWNER_HANDLE` | the OS user | Handle of the single-owner principal every action is attributed to (`GET /me`, `GET /audit`). Read once, on the first start against a database. |
-| `WISSEL_DB_PATH` | `~/.wissel/board.sqlite` | Board database. |
+
+#### Where things live
+
+The board needs these before it can read anything, settings included:
+the settings themselves are stored in `WISSEL_DB_PATH`.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `WISSEL_DB_PATH` | `~/.wissel/board.sqlite` | Board database, settings included. |
 | `WISSEL_TELEMETRY_PATH` | `~/.wissel/telemetry.jsonl` | Per-run cost and outcome log. |
 | `WISSEL_HARNESSES_PATH` | `harnesses.yaml` | Harness manifest. |
 | `WISSEL_MCP_SERVERS_PATH` | `mcp-servers.yaml` | MCP server registry. |
-| `WISSEL_TTS_URL` | `http://127.0.0.1:8880` | Local Kokoro-FastAPI service the "Make audio" pipeline step calls. |
-| `WISSEL_TTS_VOICE` | `af_heart` | Kokoro voice for that step. |
+| `WISSEL_MEMORY_PATH` | `memory/lessons.md` | Lessons file location. |
+| `WISSEL_MODELS_CACHE_PATH` | `~/.wissel/models-cache.json` | Model catalog cache. |
+| `WISSEL_INTEGRATIONS_PATH` | `integrations.yaml` | Where the ticket tracker config is read from. The env vars it names (`JIRA_EMAIL`, `JIRA_API_TOKEN` in the example) hold the credentials. See "Git and tickets". |
 | `WISSEL_AUDIO_DIR` | `~/.wissel/audio` | Where each run's MP3 is written and served from; Ask's spoken replies go in its `ask/` folder. |
-| `WISSEL_STT_URL` | `http://127.0.0.1:8000` | Local speaches service (OpenAI-compatible speech to text) Ask's voice notes go to. |
-| `WISSEL_STT_MODEL` | `Systran/faster-whisper-small` | Whisper model speaches uses (`Systran/faster-whisper-base` if small is too slow). |
-| `WISSEL_STT_LANGUAGE` | unset | ISO 639-1 code for voice notes; unset lets Whisper detect it. |
+
+#### Set once, or by tools
+
+These are set by a script, read once on the first start, or belong to
+the CLI or the tests rather than the running board.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `WISSEL_OWNER_HANDLE` | the OS user | Handle of the single-owner principal every action is attributed to (`GET /me`, `GET /audit`). Read once, on the first start against a database. |
+| `WISSEL_SUPERVISOR` | unset | `script` when `bun run serve:supervised` started Wissel (the script sets it). With it, or under systemd, `POST /admin/restart-when-idle` is allowed; with neither it is refused. |
+| `WISSEL_COMMIT` | from git | Commit to report when there's no `.git` (`src/core/version.ts`). |
 | `WISSEL_CONCIERGE_SCRIPT` | unset | e2e only: Ask's concierge answers from this JSON script (`e2e/fixtures/concierge-script.json`) instead of `claude -p`. Leave unset in real use. |
 | `WISSEL_API_URL` | `http://localhost:8787` | Server the CLI (`src/cli.ts`) talks to. |
-| `WISSEL_COMMIT` | from git | Commit to report when there's no `.git` (`src/core/version.ts`). |
+| `WISSEL_TOKEN` | unset | The CLI's API token when sign-in is on (sent as `Authorization: Bearer`). |
 
 ## `harnesses.yaml`: accounts
 
