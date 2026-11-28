@@ -1476,6 +1476,10 @@ export function createApp(
       if (url.pathname === "/board-members.js" && req.method === "GET") {
         return new Response(Bun.file(new URL("board-members.js", PUBLIC_DIR)));
       }
+      // Setup > Settings' board settings (docs/SDD-settings-tab.md §4.5).
+      if (url.pathname === "/board-settings.js" && req.method === "GET") {
+        return new Response(Bun.file(new URL("board-settings.js", PUBLIC_DIR)));
+      }
       if (url.pathname === "/board-dock.js" && req.method === "GET") {
         return new Response(Bun.file(new URL("board-dock.js", PUBLIC_DIR)));
       }
