@@ -28,6 +28,9 @@ export const POLICY_ACTION_KINDS: ReadonlySet<string> = new Set([
   "POST /workstreams/:id/import",
   // An approved lesson can become a project's card rule (§4.15).
   "POST /lessons/:id/approve",
+  // Instance settings (docs/SDD-settings-tab.md §4.4).
+  "POST /settings/:id",
+  "DELETE /settings/:id",
 ]);
 
 export interface PolicyRevision {

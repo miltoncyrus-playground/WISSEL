@@ -138,9 +138,18 @@ import { leaverTask, stopCardsOf } from "../services/leavers.ts";
 import { raiseOpenBindTask } from "../services/open-bind-task.ts";
 import { AuthorizationLog, OWNER_PRINCIPAL_ID, withAuthorizationRecords } from "../services/authorization.ts";
 import { PolicyRevisions } from "../services/policy-revision.ts";
+import { APPLIES_TEXT, isSettingKey, settingDef, STARTUP_ONLY, STARTUP_WHY } from "../core/instance-settings.ts";
+import { envLockedError, InstanceSettings } from "../services/instance-settings.ts";
 import type { Executor, NeedsYou, PipelineGraph, RoutingDecision, TaskCard, TaskResult } from "../core/types.ts";
 
 const PUBLIC_DIR = new URL("./public/", import.meta.url);
+
+/** A setting's value in the confirm message's words. */
+function settingText(v: unknown): string {
+  if (v === null || v === undefined) return "empty";
+  if (typeof v === "boolean") return v ? "on" : "off";
+  return typeof v === "string" ? JSON.stringify(v) : String(v);
+}
 
 /** /user-mode.js: src/api/public/user-mode-client.js and the src/core
  *  modules it imports, bundled into one classic script on first request
@@ -182,6 +191,12 @@ export interface CreateAppOptions {
   /** Owner tasks (docs/SDD-coordinator.md §3.4): defaults to a store in
    *  the board's own database when the board is a SqliteBoard. */
   ownerTasks?: OwnerTaskStore;
+  /** Instance settings (docs/SDD-settings-tab.md): defaults to a store
+   *  in the board's own database when the board is a SqliteBoard. */
+  instanceSettings?: InstanceSettings;
+  /** The environment the start-up-only list (§2.2) shows, read once;
+   *  process.env unless a test passes its own. */
+  startupEnv?: Record<string, string | undefined>;
   /** Runs an owner task's `check`; runViaBun unless a test fakes it. */
   ownerTaskRunner?: CommandRunner;
   /** Restart when idle (docs/SDD-coordinator.md §4.12). Defaults to one
@@ -532,6 +547,15 @@ export function createApp(
   // through for that route (docs/SDD-identity-and-permissions.md §4.3).
   // Approvals bound to content (identity card 9): arming a PR first.
   const approvals = board instanceof SqliteBoard ? new ApprovalStore(board.db) : undefined;
+  // Instance settings (docs/SDD-settings-tab.md), and the start-up-only
+  // variables as they were at start (§2.2): a secret says only whether
+  // it is set.
+  const instanceSettings = opts.instanceSettings ?? (board instanceof SqliteBoard ? new InstanceSettings(board.db) : undefined);
+  const startupEnv = opts.startupEnv ?? process.env;
+  const startupOnly = STARTUP_ONLY.map((s) => {
+    const text = startupEnv[s.env];
+    return { env: s.env, label: s.label, kind: s.kind, why: STARTUP_WHY[s.kind], set: text !== undefined, ...(text !== undefined && !s.secret ? { value: text } : {}), ...(s.secret ? { secret: true } : {}) };
+  });
   const ownerOrPermitted = (req: Request) => opts.authorization?.permitted?.(req) ?? opts.authorization?.principalFor(req) === OWNER_PRINCIPAL_ID;
   const settingsFor = (repo: string) => projects.settingsFor(repo);
   // The harness a project asks its new cards to run on (docs/SDD-project-harness.md).
@@ -1750,6 +1774,54 @@ export function createApp(
         if (req.method !== "GET" && req.method !== "POST") return json({ error: "use GET or POST" }, 405);
         const cards = (await board.list()).filter((c) => c.pr);
         return json(cards.map((c) => ({ taskId: c.id, title: c.title, ...(c.key ? { key: c.key } : {}), pr: c.pr })));
+      }
+
+      // Instance settings (docs/SDD-settings-tab.md §4.4, §4.6): every
+      // setting and the start-up-only list; a change or a reset takes a
+      // confirm step, and the confirmed call is a policy revision (the
+      // front door bumps it, POLICY_ACTION_KINDS).
+      if (url.pathname === "/settings" && req.method === "GET") {
+        if (!instanceSettings) return json({ error: "settings need the board database" }, 503);
+        return json({ settings: instanceSettings.describe(), startupOnly });
+      }
+      if (parts[0] === "settings" && parts.length === 2 && (req.method === "POST" || req.method === "DELETE")) {
+        if (opts.authorization && !ownerOrPermitted(req)) return json({ error: "this needs host.admin" }, 403);
+        if (!instanceSettings) return json({ error: "settings need the board database" }, 503);
+        const key = decodeURIComponent(parts[1]!);
+        // Only a registry key: a start-up-only name (§2.2) is never
+        // read or written here.
+        if (!isSettingKey(key)) return json({ error: `no setting called ${key}` }, 404);
+        const def = settingDef(key);
+        if (instanceSettings.source(key) === "env") return json({ error: envLockedError(def.env) }, 409);
+        const body = ((await req.json().catch(() => ({}))) ?? {}) as { value?: unknown; confirm?: unknown };
+        const from = instanceSettings.get(key);
+        let to: unknown;
+        if (req.method === "POST") {
+          if (!("value" in body)) return json({ error: "send {value}" }, 400);
+          const checked = def.validate(body.value);
+          if (!checked.ok) return json({ error: `${def.label}: ${checked.error}` }, 400);
+          to = checked.value;
+        } else {
+          to = def.default;
+        }
+        if (body.confirm !== true) {
+          const what = req.method === "POST" ? "changes" : "resets to its default";
+          return json(
+            {
+              confirmRequired: true,
+              key,
+              from,
+              to,
+              applies: def.applies,
+              message: `This ${what} "${def.label}" from ${settingText(from)} to ${settingText(to)}. It applies ${APPLIES_TEXT[def.applies]}. Send the same request with "confirm": true to apply it.`,
+            },
+            409,
+          );
+        }
+        const by = opts.authorization?.principalFor(req) ?? OWNER_PRINCIPAL_ID;
+        const r = req.method === "POST" ? instanceSettings.set(key, to, by) : instanceSettings.reset(key);
+        if (!r.ok) return json({ error: r.error }, r.status);
+        return json({ setting: instanceSettings.describe().find((s) => s.key === key), changed: r.changed });
       }
 
       // The host guard's last reading (docs/SDD-coordinator.md §4.12).
