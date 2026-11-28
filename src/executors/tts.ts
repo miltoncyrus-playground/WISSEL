@@ -92,11 +92,26 @@ export function isSafeRunId(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,128}$/.test(id);
 }
 
+/** A fixed value, or a getter read at the start of each synthesis, so a
+ *  change in Settings (docs/SDD-settings-tab.md §4.3) is used by the
+ *  next request with no restart. */
+export type Live<T> = T | (() => T);
+
+function read<T>(v: Live<T>): T {
+  return typeof v === "function" ? (v as () => T)() : v;
+}
+
+/** The Kokoro URL and voice one request uses, read once at its start. */
+interface KokoroTarget {
+  baseUrl: string;
+  voice: string;
+}
+
 export interface TtsExecutorOptions {
-  /** Kokoro-FastAPI base URL (`WISSEL_TTS_URL`). */
-  baseUrl?: string;
-  /** Kokoro voice id (`WISSEL_TTS_VOICE`). */
-  voice?: string;
+  /** Kokoro-FastAPI base URL (`ttsUrl`, `WISSEL_TTS_URL`). */
+  baseUrl?: Live<string | undefined>;
+  /** Kokoro voice id (`ttsVoice`, `WISSEL_TTS_VOICE`). */
+  voice?: Live<string | undefined>;
   /** Where MP3s are written (`WISSEL_AUDIO_DIR`); tests pass a temp dir. */
   audioDir?: string;
   /** Whole synthesis request, body included. Tests shorten it. */
@@ -161,8 +176,7 @@ function snippet(text: string): string {
 
 export class TtsExecutor implements Executor {
   readonly id = "tts";
-  private baseUrl: string;
-  private voice: string;
+  private readonly live: Pick<TtsExecutorOptions, "baseUrl" | "voice">;
   private audioDir: string;
   private timeoutMs: number;
   private healthTimeoutMs: number;
@@ -170,13 +184,20 @@ export class TtsExecutor implements Executor {
   private healthRetryMs: number;
 
   constructor(opts: TtsExecutorOptions = {}) {
-    this.baseUrl = (opts.baseUrl || DEFAULT_TTS_URL).replace(/\/+$/, "");
-    this.voice = opts.voice || DEFAULT_TTS_VOICE;
+    this.live = { baseUrl: opts.baseUrl, voice: opts.voice };
     this.audioDir = opts.audioDir || defaultAudioDir();
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TTS_TIMEOUT_MS;
     this.healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     this.healthWaitMs = opts.healthWaitMs ?? DEFAULT_HEALTH_WAIT_MS;
     this.healthRetryMs = opts.healthRetryMs ?? DEFAULT_HEALTH_RETRY_MS;
+  }
+
+  /** The Kokoro URL and voice the next request uses. */
+  target(): KokoroTarget {
+    return {
+      baseUrl: (read(this.live.baseUrl) || DEFAULT_TTS_URL).replace(/\/+$/, ""),
+      voice: read(this.live.voice) || DEFAULT_TTS_VOICE,
+    };
   }
 
   canHandle(agent: AgentDef): boolean {
@@ -191,18 +212,20 @@ export class TtsExecutor implements Executor {
     if ("error" in extracted) return fail(extracted.error);
     if (!isSafeRunId(runId!)) return fail(`run id "${runId}" can't be used as a file name`);
 
-    const spoken = await this.speak(extracted.script, audioFilePath(this.audioDir, runId!));
+    const target = this.target();
+    const spoken = await this.speakTo(target, extracted.script, audioFilePath(this.audioDir, runId!));
     if (!spoken.ok) return fail(spoken.reason);
 
-    const result: TtsAudio = { file: spoken.file, voice: this.voice, bytes: spoken.bytes, synthesisSeconds: spoken.synthesisSeconds };
-    console.log(`tts: run ${runId} audio ${result.bytes} bytes in ${result.synthesisSeconds}s (voice ${this.voice}) -> ${result.file}`);
+    const voice = target.voice;
+    const result: TtsAudio = { file: spoken.file, voice, bytes: spoken.bytes, synthesisSeconds: spoken.synthesisSeconds };
+    console.log(`tts: run ${runId} audio ${result.bytes} bytes in ${result.synthesisSeconds}s (voice ${voice}) -> ${result.file}`);
     const data = { audio: result };
     return {
       taskId: task.id,
       agentId: agent.id,
       ok: true,
       summary: [
-        `Audio made with Kokoro (voice ${this.voice}): ${(result.bytes / 1_000_000).toFixed(1)} MB in ${result.synthesisSeconds} s, saved to ${result.file}.`,
+        `Audio made with Kokoro (voice ${voice}): ${(result.bytes / 1_000_000).toFixed(1)} MB in ${result.synthesisSeconds} s, saved to ${result.file}.`,
         "",
         "```pipeline-handoff",
         JSON.stringify({ data }),
@@ -220,16 +243,20 @@ export class TtsExecutor implements Executor {
    * given up as kind "busy".
    */
   async speak(text: string, file: string, opts: { maxQueueWaitMs?: number } = {}): Promise<SpeakResult> {
+    return this.speakTo(this.target(), text, file, opts);
+  }
+
+  private async speakTo(target: KokoroTarget, text: string, file: string, opts: { maxQueueWaitMs?: number } = {}): Promise<SpeakResult> {
     try {
-      return await inKokoroQueue(this.baseUrl, () => this.synthesize(text, file), opts.maxQueueWaitMs);
+      return await inKokoroQueue(target.baseUrl, () => this.synthesize(target, text, file), opts.maxQueueWaitMs);
     } catch (e) {
       if (e instanceof KokoroBusyError) return { ok: false, kind: "busy", reason: `${e.message}. Try again in a few minutes.` };
       throw e;
     }
   }
 
-  private async synthesize(text: string, file: string): Promise<SpeakResult> {
-    const health = await this.waitForHealth();
+  private async synthesize({ baseUrl, voice }: KokoroTarget, text: string, file: string): Promise<SpeakResult> {
+    const health = await this.waitForHealth(baseUrl);
     if (health) return { ok: false, kind: "unavailable", reason: health };
     const fail = (reason: string): SpeakResult => ({ ok: false, kind: "bad-response", reason });
 
@@ -238,29 +265,29 @@ export class TtsExecutor implements Executor {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     let audio: Uint8Array;
     try {
-      const res = await fetch(`${this.baseUrl}/v1/audio/speech`, {
+      const res = await fetch(`${baseUrl}/v1/audio/speech`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "kokoro", voice: this.voice, input: text, response_format: "mp3" }),
+        body: JSON.stringify({ model: "kokoro", voice, input: text, response_format: "mp3" }),
         signal: controller.signal,
         // Bun's fetch gives up after 300 s by default, below a normal
         // synthesis on this CPU (233 to 273 s so far); our own timeoutMs
         // above is the limit.
         timeout: false,
       });
-      if (!res.ok) return fail(`Kokoro TTS at ${this.baseUrl} returned HTTP ${res.status}: ${snippet(await res.text())}`);
+      if (!res.ok) return fail(`Kokoro TTS at ${baseUrl} returned HTTP ${res.status}: ${snippet(await res.text())}`);
       const type = res.headers.get("content-type") ?? "";
       if (!/^audio\//i.test(type)) {
-        return fail(`Kokoro TTS at ${this.baseUrl} returned ${type || "no content type"}, not audio: ${snippet(await res.text())}`);
+        return fail(`Kokoro TTS at ${baseUrl} returned ${type || "no content type"}, not audio: ${snippet(await res.text())}`);
       }
       audio = new Uint8Array(await res.arrayBuffer());
     } catch (e) {
-      if (controller.signal.aborted) return { ok: false, kind: "timeout", reason: `Kokoro TTS at ${this.baseUrl} timed out after ${formatSeconds(this.timeoutMs)}` };
-      return fail(`Kokoro TTS at ${this.baseUrl} failed mid-request: ${(e as Error).message}`);
+      if (controller.signal.aborted) return { ok: false, kind: "timeout", reason: `Kokoro TTS at ${baseUrl} timed out after ${formatSeconds(this.timeoutMs)}` };
+      return fail(`Kokoro TTS at ${baseUrl} failed mid-request: ${(e as Error).message}`);
     } finally {
       clearTimeout(timer);
     }
-    if (audio.byteLength === 0) return fail(`Kokoro TTS at ${this.baseUrl} returned an empty audio body`);
+    if (audio.byteLength === 0) return fail(`Kokoro TTS at ${baseUrl} returned an empty audio body`);
     const synthesisSeconds = Math.round((performance.now() - started) / 100) / 10;
 
     // Written next to the target and renamed into place, so a crash or a
@@ -280,10 +307,10 @@ export class TtsExecutor implements Executor {
 
   /** checkHealth, retried every healthRetryMs until healthWaitMs has
    *  passed. null once healthy, else the last reason, with the wait. */
-  private async waitForHealth(): Promise<string | null> {
+  private async waitForHealth(baseUrl: string): Promise<string | null> {
     const deadline = Date.now() + this.healthWaitMs;
     for (;;) {
-      const why = await this.checkHealth();
+      const why = await this.checkHealth(baseUrl);
       if (!why) return null;
       if (Date.now() + this.healthRetryMs > deadline) {
         return this.healthWaitMs > 0 ? `${why} (still not ready after waiting ${formatSeconds(this.healthWaitMs)})` : why;
@@ -293,24 +320,24 @@ export class TtsExecutor implements Executor {
   }
 
   /** null when Kokoro says it's healthy, else why not. */
-  private async checkHealth(): Promise<string | null> {
+  private async checkHealth(baseUrl: string): Promise<string | null> {
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}/health`, { signal: AbortSignal.timeout(this.healthTimeoutMs) });
+      res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(this.healthTimeoutMs) });
     } catch (e) {
       const err = e as Error;
       const why = err.name === "TimeoutError" ? `no answer within ${formatSeconds(this.healthTimeoutMs)}` : err.message;
-      return `Kokoro TTS isn't reachable at ${this.baseUrl} (${why}). Is the kokoro-tts container running?`;
+      return `Kokoro TTS isn't reachable at ${baseUrl} (${why}). Is the kokoro-tts container running?`;
     }
     const text = await res.text().catch(() => "");
-    if (!res.ok) return `Kokoro TTS health check at ${this.baseUrl}/health returned HTTP ${res.status}: ${snippet(text)}`;
+    if (!res.ok) return `Kokoro TTS health check at ${baseUrl}/health returned HTTP ${res.status}: ${snippet(text)}`;
     let status: unknown;
     try {
       status = (JSON.parse(text) as { status?: unknown }).status;
     } catch {
       status = undefined;
     }
-    if (status !== "healthy") return `Kokoro TTS at ${this.baseUrl} isn't healthy: /health said ${snippet(text) || "nothing"}`;
+    if (status !== "healthy") return `Kokoro TTS at ${baseUrl} isn't healthy: /health said ${snippet(text) || "nothing"}`;
     return null;
   }
 }
