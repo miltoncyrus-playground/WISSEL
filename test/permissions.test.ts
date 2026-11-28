@@ -28,6 +28,7 @@ const SERVER_WRITES: [string, string][] = [
   ["POST", "/workstreams/w1/owner-comments/read"], ["POST", "/workstreams/w1/channel/flush"], ["POST", "/workstreams/w1/decisions/start"],
   ["POST", "/decisions/d1/flip"], ["POST", "/inbox"], ["POST", "/lessons/k1/approve"], ["POST", "/lessons/k1/reject"],
   ["POST", "/admin/shadow"], ["POST", "/admin/restart-when-idle"], ["DELETE", "/admin/restart-when-idle"], ["POST", "/admin/pr-watch"],
+  ["POST", "/settings/orchestrator"], ["DELETE", "/settings/orchestrator"],
   ["POST", "/members"], ["POST", "/members/m1/disable"], ["POST", "/members/m1/tokens"], ["POST", "/members/m1/grants"], ["DELETE", "/grants/g1"],
   ["POST", "/tokens"], ["DELETE", "/tokens/t1"], ["POST", "/auth/logout"],
 ];
