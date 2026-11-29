@@ -4,13 +4,17 @@
 // from stdout. The process is tracked by child-processes.ts, so a server
 // shutdown stops it like any card run.
 //
-// This card is the host only. The Wissel MCP tools and the coordinator
-// token (card 2), routing events and owner messages in (card 3), the
-// transcript store (card 4), and the mode, spend cap, sign-in rule and
-// context refresh (card 6) come later. Until then nothing in the server
-// starts a session; the host is driven by its own tests.
+// The session acts only through the Wissel MCP tools (card 2,
+// src/mcp/wissel-coordinator.ts): the host writes their --mcp-config
+// file, allows nothing else (--allowedTools mcp__wissel__*), and mints
+// the coordinator token into the process env when a process starts,
+// revoking it when the process stops. Routing events and owner messages
+// in (card 3), the transcript store (card 4), and the mode, spend cap,
+// sign-in rule and context refresh (card 6) come later. Until then
+// nothing in the server starts a session; the host is driven by its own
+// tests.
 import type { Database } from "bun:sqlite";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Harness, Project, TaskCard } from "../core/types.ts";
@@ -50,6 +54,50 @@ export const STOP_GRACE_MS = 3000;
 /** How many decisions the briefing lists. */
 export const BRIEFING_DECISIONS = 20;
 export const DEFAULT_INSTRUCTIONS_PATH = join(import.meta.dir, "..", "..", "agents", "coordinator-session.md");
+
+// ---------------------------------------------------------------------------
+// The tools and the token (§4.2).
+
+/** The Wissel MCP server's entry point. */
+export const MCP_SERVER_PATH = join(import.meta.dir, "..", "mcp", "wissel-coordinator.ts");
+/** Everything the session may call: the Wissel tools and nothing else,
+ *  so no Bash, no file edits and no gh. */
+export const COORDINATOR_ALLOWED_TOOLS = "mcp__wissel__*";
+export const MCP_CONFIG_FILE = "wissel-mcp.json";
+/** The tool whose calls the host records as notes. */
+export const NOTE_TOOL = "mcp__wissel__note";
+
+/** The --mcp-config file. It holds no secret: the server's env names the
+ *  variables, and claude fills them from its own env, where the host put
+ *  the token. */
+export function mcpConfigFor(serverCommand: string[]): { mcpServers: Record<string, unknown> } {
+  return {
+    mcpServers: {
+      wissel: {
+        type: "stdio",
+        command: serverCommand[0],
+        args: serverCommand.slice(1),
+        env: { WISSEL_API_URL: "${WISSEL_API_URL}", WISSEL_TOKEN: "${WISSEL_TOKEN}", WISSEL_WORKSTREAM_ID: "${WISSEL_WORKSTREAM_ID}" },
+      },
+    },
+  };
+}
+
+/** The coordinator token for one process: env for it, and its revoke. */
+export type SessionCredentials = { ok: true; env: Record<string, string>; revoke: () => void } | { ok: false; error: string };
+
+/** The real credentials: a coordinator token from the identity store,
+ *  and the board's URL for the tools to call. */
+export function coordinatorCredentials(
+  identity: { issueCoordinatorToken(workstreamId: string, name?: string): { ok: true; secret: string } | { ok: false; error: string }; revokeCoordinatorToken(workstreamId: string, tokenSecret?: string): void },
+  apiUrl: string,
+): (ws: Workstream) => SessionCredentials {
+  return (ws) => {
+    const t = identity.issueCoordinatorToken(ws.id, ws.name);
+    if (!t.ok) return t;
+    return { ok: true, env: { WISSEL_TOKEN: t.secret, WISSEL_API_URL: apiUrl.replace(/\/$/, "") }, revoke: () => identity.revokeCoordinatorToken(ws.id, t.secret) };
+  };
+}
 
 /** Columns after the key and state, each added to an older table that
  *  lacks it. A column added later goes at the end of this list. */
@@ -278,6 +326,13 @@ export interface CoordinatorSessionDeps {
   command?: string[];
   /** Added to the harness env, after it. Tests pass FAKE_CLAUDE_*. */
   extraEnv?: Record<string, string>;
+  /** Mints the coordinator token for each process (coordinatorCredentials).
+   *  Without it the tools get no token and refuse every call. */
+  credentials?: (ws: Workstream) => SessionCredentials;
+  /** argv of the Wissel MCP server. Default: this bun, MCP_SERVER_PATH. */
+  mcpServerCommand?: string[];
+  /** A `note` tool call: a transcript line once card 4's store exists. */
+  onNote?: (workstreamId: string, text: string) => void;
   isTrusted?: (folder: string, harness: Harness) => Promise<boolean>;
   instructions?: () => Promise<string>;
   spawn?: SessionSpawner;
@@ -304,6 +359,8 @@ interface Live {
   exiting?: ExitReason;
   stderrTail: string;
   errorText: string;
+  /** Revokes this process's coordinator token. */
+  revoke?: () => void;
 }
 
 export type StartOutcome = { ok: true } | { ok: false; error: string };
@@ -381,7 +438,10 @@ export class CoordinatorSessionHost {
     this.clearRetry(workstreamId);
     this.crashes.delete(workstreamId);
     const live = this.live.get(workstreamId);
-    if (live) await this.endProcess(workstreamId, live, "stop");
+    if (live) {
+      await this.endProcess(workstreamId, live, "stop");
+      this.revokeToken(live);
+    }
     this.setRow(workstreamId, { state: "stopped" });
   }
 
@@ -423,6 +483,16 @@ export class CoordinatorSessionHost {
     const row = this.deps.store.update(workstreamId, patch);
     if (row.state !== before) this.emit({ workstreamId, kind: "state", row });
     return row;
+  }
+
+  private revokeToken(live: Live): void {
+    const revoke = live.revoke;
+    live.revoke = undefined;
+    try {
+      revoke?.();
+    } catch (err) {
+      this.log(`coordinator session: revoking the token failed: ${(err as Error).message}`);
+    }
   }
 
   private clearRetry(workstreamId: string): void {
@@ -484,15 +554,27 @@ export class CoordinatorSessionHost {
     // (a control_request line, then a user line) on claude 2.1.296
     // (remoteControlStdin, claude-cli.ts). The stand-in
     // test/fixtures/claude-stream/claude pins what the host reads.
-    // MCP tools (--mcp-config, --allowedTools mcp__wissel__*) are card 2.
-    const cmd = [...(this.deps.command ?? ["claude"]), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "default"];
+    // The Wissel tools (card 2): --mcp-config names the server, and
+    // --strict-mcp-config keeps the account's other MCP servers out.
+    // `${VAR}` in the config's env is filled by claude from its own env.
+    const mcpConfig = join(folder, MCP_CONFIG_FILE);
+    await writeFile(mcpConfig, `${JSON.stringify(mcpConfigFor(this.deps.mcpServerCommand ?? [process.execPath, "run", MCP_SERVER_PATH]), null, 2)}\n`);
+    const cmd = [...(this.deps.command ?? ["claude"]), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "default", "--mcp-config", mcpConfig, "--strict-mcp-config", "--allowedTools", COORDINATOR_ALLOWED_TOOLS];
     if (resumeId) cmd.push("--resume", resumeId);
     if (harness.model) cmd.push("--model", harness.model);
+    // The coordinator token, minted per process and revoked when it exits.
+    const creds = this.deps.credentials?.(ws);
+    if (creds && !creds.ok) {
+      const error = `no coordinator token: ${creds.error}`;
+      this.setRow(workstreamId, { state: "stopped", lastError: error });
+      return { ok: false, error };
+    }
     // Card runs force these two empty too (runClaude): an ambient API key
-    // would override the harness's own sign-in.
-    const env = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ...(this.deps.extraEnv ?? {}) };
+    // would override the harness's own sign-in. WISSEL_TOKEN is set even
+    // without credentials, so no token from the server's own env leaks in.
+    const env = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: workstreamId, ...(this.deps.extraEnv ?? {}) };
 
-    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "" };
+    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", ...(creds?.ok ? { revoke: creds.revoke } : {}) };
     let proc: SessionProcess;
     try {
       proc = (this.deps.spawn ?? spawnSessionProcess)(cmd, {
@@ -504,6 +586,7 @@ export class CoordinatorSessionHost {
         },
       });
     } catch (e) {
+      live.revoke?.();
       const error = `failed to spawn claude: ${(e as Error).message}`;
       this.setRow(workstreamId, { state: "stopped", lastError: error });
       return { ok: false, error };
@@ -568,6 +651,14 @@ export class CoordinatorSessionHost {
       else this.log(`coordinator session ${workstreamId}: running without Remote Control: ${typeof m.response.error === "string" ? m.response.error : "request not accepted"}`);
       return;
     }
+    if (m.type === "assistant" && this.deps.onNote) {
+      const content = (msg as { message?: { content?: unknown } }).message?.content;
+      for (const c of Array.isArray(content) ? content : []) {
+        const block = c as { type?: unknown; name?: unknown; input?: { text?: unknown } };
+        if (block.type === "tool_use" && block.name === NOTE_TOOL && typeof block.input?.text === "string" && block.input.text.trim()) this.deps.onNote(workstreamId, block.input.text.trim().slice(0, 2000));
+      }
+      return;
+    }
     if (m.type !== "result") return;
     if (m.is_error === true && typeof m.result === "string") live.errorText = m.result;
     const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
@@ -610,6 +701,9 @@ export class CoordinatorSessionHost {
   }
 
   private async onExit(workstreamId: string, ws: Workstream, harness: Harness, live: Live, code: number, spawnError?: string): Promise<void> {
+    // The token ends with its process, however it ended: stop, idle,
+    // shutdown or crash. The next process gets a fresh one.
+    this.revokeToken(live);
     if (live.idleTimer) clearTimeout(live.idleTimer);
     if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
     if (live.inFlight !== undefined && !live.briefing) {
