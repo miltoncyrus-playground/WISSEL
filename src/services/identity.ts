@@ -22,6 +22,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { OWNER_PRINCIPAL_ID, type Principal } from "./authorization.ts";
+import { COORDINATOR_PREFIX, coordinatorPrincipalId, isCoordinatorPrincipal } from "./permissions.ts";
 
 export const SESSION_COOKIE = "wissel_session";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -30,6 +31,8 @@ const TOKEN_PREFIX = "wsl_";
 /** A card run's token (card 8): reaches only that card. */
 const CARD_TOKEN_PREFIX = "wsc_";
 export const CARD_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+/** A coordinator session's token (docs/SDD-coordinator-session.md §4.2). */
+const COORDINATOR_TOKEN_PREFIX = "wso_";
 const HANDLE = /^[a-z][a-z0-9-]{1,31}$/;
 
 export function authMode(env: Record<string, string | undefined>): "owner" | "tokens" {
@@ -69,6 +72,8 @@ export interface Caller {
   tokenName?: string;
   /** A card run's agent: the one card its token reaches. */
   cardId?: string;
+  /** A coordinator session: the workstream its token acts in. */
+  coordinatorOf?: string;
 }
 
 export class IdentityStore {
@@ -84,6 +89,8 @@ export class IdentityStore {
       permissions TEXT NOT NULL, createdAt TEXT NOT NULL, lastUsedAt TEXT, expiresAt TEXT, revokedAt TEXT)`);
     db.run(`CREATE TABLE IF NOT EXISTS card_tokens (
       hash TEXT PRIMARY KEY, principalId TEXT NOT NULL, taskId TEXT NOT NULL, createdAt TEXT NOT NULL, expiresAt TEXT NOT NULL, revokedAt TEXT)`);
+    db.run(`CREATE TABLE IF NOT EXISTS coordinator_tokens (
+      hash TEXT PRIMARY KEY, principalId TEXT NOT NULL, workstreamId TEXT NOT NULL, createdAt TEXT NOT NULL, revokedAt TEXT)`);
     db.run(`CREATE TABLE IF NOT EXISTS bootstrap_links (
       hash TEXT PRIMARY KEY, expiresAt TEXT NOT NULL, usedAt TEXT)`);
   }
@@ -106,6 +113,7 @@ export class IdentityStore {
   /** A new person, with no sessions and no tokens. */
   addPerson(handle: unknown, display: unknown): { ok: true; principal: Principal } | { ok: false; error: string } {
     if (typeof handle !== "string" || !HANDLE.test(handle)) return { ok: false, error: "handle must be 2 to 32 lower-case letters, digits or hyphens, starting with a letter" };
+    if (handle.startsWith(COORDINATOR_PREFIX)) return { ok: false, error: `handles starting "${COORDINATOR_PREFIX}" are the coordinator sessions'` };
     if (display !== undefined && (typeof display !== "string" || !display.trim() || display.length > 100)) return { ok: false, error: "display must be 1 to 100 characters" };
     if (this.db.query("SELECT 1 FROM principals WHERE handle = ?").get(handle)) return { ok: false, error: `handle "${handle}" is taken` };
     const p: Principal = { id: randomUUID(), kind: "person", handle, display: typeof display === "string" ? display.trim() : handle, createdAt: this.now().toISOString() };
@@ -125,6 +133,7 @@ export class IdentityStore {
       this.db.run("UPDATE principals SET disabledAt = ? WHERE id = ?", [at, id]);
       this.db.run("UPDATE sessions SET revokedAt = ? WHERE principalId = ? AND revokedAt IS NULL", [at, id]);
       this.db.run("UPDATE api_tokens SET revokedAt = ? WHERE principalId = ? AND revokedAt IS NULL", [at, id]);
+      this.db.run("UPDATE coordinator_tokens SET revokedAt = ? WHERE principalId = ? AND revokedAt IS NULL", [at, id]);
     })();
     return { ok: true, principal: this.principal(id)! };
   }
@@ -177,6 +186,7 @@ export class IdentityStore {
     const p = this.principal(principalId);
     if (!p || p.disabledAt) return { ok: false, error: "no such member, or disabled" };
     if (p.kind === "agent") return { ok: false, error: "an agent principal holds no tokens of its own" };
+    if (isCoordinatorPrincipal(p.id)) return { ok: false, error: "a coordinator holds only the token its session host mints" };
     if (typeof name !== "string" || !name.trim() || name.length > 60) return { ok: false, error: "name must be 1 to 60 characters, e.g. \"mac-mini cli\"" };
     if (expiresAt !== undefined && (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt)) || Date.parse(expiresAt) <= this.now().getTime())) return { ok: false, error: "expiresAt must be a future date and time" };
     const s = secret(TOKEN_PREFIX);
@@ -218,6 +228,45 @@ export class IdentityStore {
     this.db.run("UPDATE card_tokens SET revokedAt = ? WHERE principalId = ? AND revokedAt IS NULL", [this.now().toISOString(), principalId]);
   }
 
+  // ---- coordinator sessions (docs/SDD-coordinator-session.md §4.2) ----
+
+  /** Mints the token for a workstream's coordinator session: its
+   *  `service` principal (`coordinator-<workstreamId>`, made the first
+   *  time) and a fresh secret. Any earlier token of that workstream is
+   *  revoked first, so at most one is live. The principal holds no grants
+   *  and can be given none (permissions.ts): what it reaches is
+   *  coordinatorReaches(), and the gate decides each action. Refuses a
+   *  principal the owner disabled. */
+  issueCoordinatorToken(workstreamId: string, name?: string): { ok: true; secret: string; principalId: string } | { ok: false; error: string } {
+    const at = this.now().toISOString();
+    const principalId = coordinatorPrincipalId(workstreamId);
+    const existing = this.principal(principalId);
+    if (existing?.disabledAt) return { ok: false, error: `the coordinator principal ${principalId} is disabled` };
+    if (!existing) {
+      const handle = this.db.query("SELECT 1 FROM principals WHERE handle = ?").get(principalId) ? `${principalId}-${randomBytes(3).toString("hex")}` : principalId;
+      this.db.run("INSERT INTO principals (id, kind, handle, display, createdAt) VALUES (?, 'service', ?, ?, ?)", [principalId, handle, `Coordinator of ${name ? `"${name.slice(0, 60)}"` : workstreamId.slice(0, 8)}`, at]);
+    }
+    const s = secret(COORDINATOR_TOKEN_PREFIX);
+    this.db.transaction(() => {
+      this.db.run("UPDATE coordinator_tokens SET revokedAt = ? WHERE workstreamId = ? AND revokedAt IS NULL", [at, workstreamId]);
+      this.db.run("INSERT INTO coordinator_tokens (hash, principalId, workstreamId, createdAt) VALUES (?, ?, ?, ?)", [hashSecret(s), principalId, workstreamId, at]);
+    })();
+    return { ok: true, secret: s, principalId };
+  }
+
+  /** Ends a workstream's coordinator token when its session stops,
+   *  however it stops: the one `tokenSecret` names, else every live one. */
+  revokeCoordinatorToken(workstreamId: string, tokenSecret?: string): void {
+    const at = this.now().toISOString();
+    if (tokenSecret) this.db.run("UPDATE coordinator_tokens SET revokedAt = ? WHERE workstreamId = ? AND hash = ? AND revokedAt IS NULL", [at, workstreamId, hashSecret(tokenSecret)]);
+    else this.db.run("UPDATE coordinator_tokens SET revokedAt = ? WHERE workstreamId = ? AND revokedAt IS NULL", [at, workstreamId]);
+  }
+
+  /** Whether a workstream's coordinator holds a live token. */
+  coordinatorTokenLive(workstreamId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM coordinator_tokens WHERE workstreamId = ? AND revokedAt IS NULL").get(workstreamId);
+  }
+
   // ---- the check ----
 
   /** Who a request is from, or undefined: a live session cookie, else a
@@ -231,6 +280,13 @@ export class IdentityStore {
       const p = this.principal(c.principalId!);
       if (!p || p.kind !== "agent" || p.disabledAt) return undefined;
       return { principal: p, via: "token", cardId: c.taskId! };
+    }
+    if (bearer?.startsWith(COORDINATOR_TOKEN_PREFIX)) {
+      const c = this.db.query("SELECT * FROM coordinator_tokens WHERE hash = ?").get(hashSecret(bearer)) as Record<string, string | null> | null;
+      if (!c || c.revokedAt) return undefined;
+      const p = this.principal(c.principalId!);
+      if (!p || p.kind !== "service" || !isCoordinatorPrincipal(p.id) || p.disabledAt) return undefined;
+      return { principal: p, via: "token", coordinatorOf: c.workstreamId! };
     }
     if (bearer) {
       const t = this.db.query("SELECT * FROM api_tokens WHERE hash = ?").get(hashSecret(bearer)) as Record<string, string | null> | null;
