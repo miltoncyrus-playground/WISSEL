@@ -536,6 +536,9 @@ export class SqliteBoard implements Board {
       // TaskResult.reviewGrants: crash recovery re-drives a recorded
       // verdict (resumeAfterReviewVerdict) and needs them too.
       "ALTER TABLE task_results ADD COLUMN reviewGrants TEXT;",
+      // TaskResult.decision: a decision card's parsed answer, so its
+      // result says what it decided (2026-11-28: it was dropped).
+      "ALTER TABLE task_results ADD COLUMN decision TEXT;",
       // TaskResult.remoteSessionUrl: the run's claude.ai Remote Control
       // session, so a finished card still links to its conversation.
       "ALTER TABLE task_results ADD COLUMN remoteSessionUrl TEXT;",
@@ -915,7 +918,7 @@ export class SqliteBoard implements Board {
   async recordResult(input: TaskResult): Promise<void> {
     const result: TaskResult = { ...input, finishedAt: input.finishedAt ?? new Date().toISOString() };
     this.db.run(
-      "INSERT INTO task_results (taskId, agentId, ok, summary, artifacts, worktree, actualCost, harnessId, subagents, verdict, reviewFeedback, mcpCalls, permissionDenials, reviewGrants, remoteSessionUrl, finishedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO task_results (taskId, agentId, ok, summary, artifacts, worktree, actualCost, harnessId, subagents, verdict, reviewFeedback, mcpCalls, permissionDenials, reviewGrants, remoteSessionUrl, finishedAt, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       [
         result.taskId,
         result.agentId,
@@ -933,6 +936,7 @@ export class SqliteBoard implements Board {
         result.reviewGrants?.length ? JSON.stringify(result.reviewGrants) : null,
         result.remoteSessionUrl ?? null,
         result.finishedAt!,
+        result.decision ? JSON.stringify(result.decision) : null,
       ],
     );
     // A finished run has used up whatever session it was resuming; a
@@ -962,6 +966,7 @@ export class SqliteBoard implements Board {
       finishedAt: string | null;
       mergedSha: string | null;
       mergedAt: string | null;
+      decision: string | null;
     } | null;
     if (!row) return undefined;
     return {
@@ -981,6 +986,7 @@ export class SqliteBoard implements Board {
       ...(row.reviewGrants ? { reviewGrants: JSON.parse(row.reviewGrants) as string[] } : {}),
       ...(row.remoteSessionUrl ? { remoteSessionUrl: row.remoteSessionUrl } : {}),
       ...(row.mergedSha ? { mergedSha: row.mergedSha, mergedAt: row.mergedAt ?? undefined } : {}),
+      ...(row.decision ? { decision: JSON.parse(row.decision) as TaskResult["decision"] } : {}),
       finishedAt: row.finishedAt ?? undefined,
     };
   }

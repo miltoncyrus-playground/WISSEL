@@ -141,6 +141,8 @@ import { needsYouFor, needsYouLogLine, type NeedsYouOptions } from "../services/
 import { OwnerTaskStore, ownerTaskError, type NewOwnerTask, type OwnerTaskStatus } from "../services/owner-tasks.ts";
 import { isLoopback, resolveBind } from "../core/bind.ts";
 import { harnessLimitTask, type HarnessLimitEvent } from "../core/harness-limit.ts";
+import { describeProposal } from "../services/proposal.ts";
+import { workstreamPolicyChanges } from "../services/workstreams.ts";
 import { authMode, IdentityStore } from "../services/identity.ts";
 import { callerOf, principalOf, withIdentityRoutes, withSignIn } from "./sign-in.ts";
 import { wasPermitted, withPermissions } from "./permission-door.ts";
@@ -1120,11 +1122,16 @@ export function createApp(
           },
           ask: async (a, record, forWhom) => {
             if (!ownerTasks) return undefined;
-            const { payload: _p, ...shown } = a;
+            // What it would do, in words: the decider's proposal and its
+            // reason, not the action's JSON.
             const r = await ownerTasks.create({
               title: `Wissel asks ${forWhom}: ${a.kind}${a.decisionKind ? ` (${a.decisionKind})` : ""}`,
-              why: `The gate (${record.rule}) wants ${forWhom} to decide before Wissel does this: ${JSON.stringify(shown)}.`,
-              steps: ["Read what Wissel would do", "Do it yourself if it should happen, then press Done; or Dismiss to drop it"],
+              why: [`The gate (rule: ${record.rule}) wants ${forWhom} to decide before Wissel does this:`, ...describeProposal(a as never)].join("\n"),
+              steps: [
+                "Read what Wissel proposes",
+                `To let Wissel do this kind itself from now on, add ${a.decisionKind ?? a.kind} to the project's ${a.decisionKind ? "decideAlone" : "role"} (Settings in the coordinator window)`,
+                "Otherwise do it yourself and press Done, or Dismiss to drop it",
+              ],
             });
             return r.ok ? r.task.id : undefined;
           },
@@ -1861,8 +1868,14 @@ export function createApp(
           return json(inbox?.list({ workstreamId: ws.id, unhandled: url.searchParams.get("unhandled") === "1", limit: Number(url.searchParams.get("limit") ?? 200) }) ?? []);
         }
         if (seg.length === 2 && req.method === "PATCH") {
-          const check = workstreamCheck(await req.json().catch(() => undefined), exists, true);
+          const raw = ((await req.json().catch(() => undefined)) ?? {}) as Record<string, unknown>;
+          const { confirm, ...body } = raw;
+          const check = workstreamCheck(body, exists, true);
           if (!check.ok) return json({ error: check.error }, 400);
+          // A change to what a project may do (role, decider, decideAlone,
+          // mustAsk, never) takes the same confirm step as a role change.
+          const changes = check.input.projects ? workstreamPolicyChanges(ws.projects, check.input.projects) : [];
+          if (changes.length && confirm !== true) return json({ confirmRequired: true, message: `This changes what Wissel may do: ${changes.join("; ")}. Send the same PATCH with "confirm": true to apply it.` }, 409);
           const r = workstreams.update(ws.id, check.input);
           return r.ok ? json(r.workstream) : json({ error: r.error }, r.status);
         }
