@@ -1,0 +1,155 @@
+#!/usr/bin/env bun
+// A multi-turn stand-in for `claude -p --input-format stream-json
+// --output-format stream-json --verbose` (docs/SDD-coordinator-session.md
+// §6). It reads stream-json lines from stdin, held open, and answers each
+// `user` line as one turn from a script: assistant text, an optional tool
+// call and its result, then a `result` with usage. It answers the Remote
+// Control control_request too. No model is called.
+//
+// It pins the shapes the session host reads. If the real CLI changes
+// them, the host breaks; see the version note beside the spawn in
+// src/services/coordinator-session.ts.
+//
+// Environment:
+// - FAKE_CLAUDE_SCRIPT: path to a JSON Script (below). Optional.
+// - FAKE_CLAUDE_LOG: path to a JSONL log, appended to: one
+//   {event:"spawn", argv, pid} per process and one {event:"stdin", line}
+//   per line read. A test reads it to check argv (--resume) and order.
+//   The spawn count in it also picks `spawns[i]` from the script.
+//
+// Script: { sessionId?, remoteControl?: "ok" | "refuse" | "silent",
+//   untrusted?: boolean, crashOnStart?: boolean, turns?: Turn[],
+//   spawns?: Script[] }
+// Turn: { text?, toolCall?: { name, input }, delayMs?, crash?: boolean,
+//   costUsd?, inputTokens?, outputTokens? }
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+
+interface Turn {
+  text?: string;
+  toolCall?: { name: string; input: unknown };
+  delayMs?: number;
+  crash?: boolean;
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+interface Script {
+  sessionId?: string;
+  remoteControl?: "ok" | "refuse" | "silent";
+  untrusted?: boolean;
+  crashOnStart?: boolean;
+  turns?: Turn[];
+  spawns?: Script[];
+}
+
+const argv = process.argv.slice(2);
+const logPath = process.env.FAKE_CLAUDE_LOG;
+const log = (entry: Record<string, unknown>) => {
+  if (logPath) appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
+};
+
+const spawnIndex = logPath && existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter((l) => l.includes('"event":"spawn"')).length : 0;
+log({ event: "spawn", argv, pid: process.pid });
+
+const base: Script = process.env.FAKE_CLAUDE_SCRIPT ? (JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCRIPT, "utf8")) as Script) : {};
+const script: Script = { ...base, ...(base.spawns?.[spawnIndex] ?? {}) };
+
+const resumeAt = argv.indexOf("--resume");
+const sessionId = resumeAt >= 0 ? argv[resumeAt + 1]! : (script.sessionId ?? `fake-session-${process.pid}`);
+
+const out = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+if (script.crashOnStart) {
+  process.stderr.write("stand-in: crashing on start\n");
+  process.exit(3);
+}
+
+let turnIndex = 0;
+let initSent = false;
+let chain: Promise<void> = Promise.resolve();
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((c) => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("");
+  return "";
+}
+
+async function answerTurn(userText: string): Promise<void> {
+  const n = ++turnIndex;
+  const turn = script.turns?.[n - 1] ?? {};
+  if (!initSent) {
+    initSent = true;
+    out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools: [], model: "stand-in" });
+  }
+  if (script.untrusted) {
+    const msg = `Ignoring permissions.allow entries from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects["${process.cwd()}"].hasTrustDialogAccepted: true.`;
+    out({ type: "result", subtype: "error_during_execution", is_error: true, result: msg, session_id: sessionId, num_turns: n });
+    process.exit(1);
+  }
+  if (turn.delayMs) await sleep(turn.delayMs);
+  if (turn.crash) {
+    process.stderr.write(`stand-in: crashing on turn ${n}\n`);
+    process.exit(2);
+  }
+  const text = turn.text ?? `reply ${n}: ${userText.slice(0, 80)}`;
+  if (turn.toolCall) {
+    const id = `toolu_${n}`;
+    out({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
+    out({ type: "user", session_id: sessionId, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } });
+  }
+  out({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text }] } });
+  const inputTokens = turn.inputTokens ?? 1000 * n;
+  out({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: text,
+    session_id: sessionId,
+    num_turns: n,
+    total_cost_usd: turn.costUsd ?? 0.01,
+    usage: { input_tokens: inputTokens, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: turn.outputTokens ?? 50 },
+  });
+}
+
+function handleLine(line: string): void {
+  if (!line.trim()) return;
+  log({ event: "stdin", line });
+  let msg: { type?: string; request_id?: string; request?: { subtype?: string }; message?: { content?: unknown } };
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.type === "control_request" && msg.request?.subtype === "remote_control") {
+    const mode = script.remoteControl ?? "ok";
+    if (mode === "silent") return;
+    out(
+      mode === "ok"
+        ? { type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { session_url: `https://claude.ai/code/${sessionId}` } } }
+        : { type: "control_response", response: { subtype: "error", request_id: msg.request_id, error: "Remote Control is not available on this account" } },
+    );
+    return;
+  }
+  if (msg.type === "user") {
+    const userText = textOf(msg.message?.content);
+    chain = chain.then(() => answerTurn(userText));
+  }
+}
+
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+while (true) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+  let idx: number;
+  while ((idx = buffer.indexOf("\n")) !== -1) {
+    handleLine(buffer.slice(0, idx));
+    buffer = buffer.slice(idx + 1);
+  }
+}
+handleLine(buffer);
+await chain;
+process.exit(0);
