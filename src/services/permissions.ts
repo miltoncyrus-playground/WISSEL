@@ -92,6 +92,9 @@ export class GrantStore {
   can(principalId: string, permission: Permission, place?: Place): boolean {
     if (principalId === OWNER_PRINCIPAL_ID) return true;
     if (this.kindOf(principalId) === "agent") return false;
+    // A coordinator's reach is coordinatorReaches(), and the gate decides
+    // each of its actions: no stored grant ever widens it.
+    if (isCoordinatorPrincipal(principalId)) return false;
     return this.grantsOf(principalId).some((g) => g.permissions.includes(permission) && covers(g.scope, place));
   }
 
@@ -111,6 +114,7 @@ export class GrantStore {
     const kind = this.kindOf(principalId);
     if (!kind) return { ok: false, status: 404, error: "no such member" };
     if (kind === "agent") return { ok: false, status: 403, error: "an agent principal can never hold a grant" };
+    if (isCoordinatorPrincipal(principalId)) return { ok: false, status: 403, error: "a coordinator holds no grants: its workstream's role decides, through the gate" };
     if (this.disabled(principalId)) return { ok: false, status: 403, error: "this member is disabled" };
     const place = placeOfScope(s);
     if (!this.can(by, "member.manage", place)) return { ok: false, status: 403, error: s.kind === "instance" ? "granting at instance scope needs member.manage there" : `granting in this ${s.kind} needs member.manage there` };
@@ -192,6 +196,38 @@ function toGrant(r: Row): Grant {
     ...(r.expiresAt ? { expiresAt: r.expiresAt } : {}),
     ...(r.revokedAt ? { revokedAt: r.revokedAt } : {}),
   };
+}
+
+// ---- The coordinator (docs/SDD-coordinator-session.md §4.2) ------------
+
+/** The coordinator session's principal: kind `service`, one per
+ *  workstream, id and handle `coordinator-<workstreamId>`. */
+export const COORDINATOR_PREFIX = "coordinator-";
+export const coordinatorPrincipalId = (workstreamId: string) => `${COORDINATOR_PREFIX}${workstreamId}`;
+export const isCoordinatorPrincipal = (principalId: string) => principalId.startsWith(COORDINATOR_PREFIX);
+
+/** What a coordinator token reaches. Its grants are its workstream's
+ *  role, read through the gate: it reads the board, and its one write is
+ *  `POST /workstreams/<its own>/actions`, where the gate decides each
+ *  action by that role. It never reaches members, grants, tokens, the
+ *  host, settings, harnesses or the audit log (identity SDD §6:
+ *  host.admin and member.manage are never the coordinator's), so nothing
+ *  a fenced PR body says can change a role, a grant or a setting. */
+export function coordinatorReaches(method: string, pathname: string, workstreamId: string): boolean {
+  const p = pathname.split("/").filter(Boolean).map((s) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return "\u0000";
+    }
+  });
+  if (method === "POST") return p.length === 3 && p[0] === "workstreams" && p[1] === workstreamId && p[2] === "actions";
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (pathname === "/me") return true;
+  if (p[0] === "tasks") return p.length >= 1 && p.length <= 3;
+  if (p[0] === "owner-tasks" || p[0] === "projects") return p.length <= 2;
+  if (p[0] === "workstreams") return p.length >= 2 && p[1] === workstreamId && p.length <= 3;
+  return false;
 }
 
 // ---- The route table (§4.3) -------------------------------------------
