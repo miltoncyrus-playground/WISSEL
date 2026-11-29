@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { SqliteBoard } from "../src/services/board.ts";
 import { Registry } from "../src/core/registry.ts";
 import { Router } from "../src/core/router.ts";
-import { MAX_PUSHBACKS, Orchestrator, resumeAfterReviewVerdict } from "../src/core/orchestrator.ts";
+import { MAX_PUSHBACKS, Orchestrator, REVIEW_WORKTREE_NOTE, resumeAfterReviewVerdict } from "../src/core/orchestrator.ts";
 import { WriteExecutor } from "../src/executors/write.ts";
 import { ReadOnlyExecutor } from "../src/executors/readonly.ts";
 import { runViaBun } from "../src/executors/claude-cli.ts";
@@ -223,7 +223,10 @@ test("regression: a reviewTarget:'diff'-or-undefined implementer's reviewer task
     await fixture.orchestrator.sweep();
 
     const reviewerTask = (await fixture.board.list()).find((t) => t.parentTaskId === task.id);
-    expect(reviewerTask!.body).toBe(task.body);
+    // The implementer's own body, unchanged, then the note that
+    // uncommitted worktree changes are what to review.
+    expect(reviewerTask!.body.startsWith(task.body)).toBe(true);
+    expect(reviewerTask!.body.slice(task.body.length)).toBe(REVIEW_WORKTREE_NOTE);
   } finally {
     await cleanup(fixture);
   }
@@ -295,7 +298,7 @@ test("a reviewTarget:'tool-calls' implementer's reviewer task body embeds the fo
 
     const reviewerTask = (await board.list()).find((t) => t.parentTaskId === task.id);
     expect(reviewerTask).toBeDefined();
-    expect(reviewerTask!.body).toBe(`${task.body}\n\n---\nTool calls made:\n${formatMcpTranscript(implResult!.mcpCalls!)}`);
+    expect(reviewerTask!.body.startsWith(`${task.body}\n\n---\nTool calls made:\n${formatMcpTranscript(implResult!.mcpCalls!)}`)).toBe(true);
     expect(reviewerTask!.body).not.toBe(task.body);
   } finally {
     await rm(repo, { recursive: true, force: true });

@@ -131,8 +131,17 @@ project in it has:
 A role changes only through `POST
 /workstreams/:id/projects/:projectId/role {role}`. The first call answers
 409 with what would change, and the same call with `"confirm": true`
-applies it. Only the owner may make it. Every workstream or role write is
-a policy revision.
+applies it. Only the owner may make it. A `PATCH /workstreams/:id` that
+changes a project's role, decider, `decideAlone`, `mustAsk` or `never`
+takes the same confirm step, and its 409 lists each change. Every
+workstream or role write is a policy revision.
+
+When the gate asks before acting, the owner task says what Wissel
+proposes in words: the decider's answer and its reason. It also says how
+to let Wissel take that kind of decision itself. A decision card's result
+(`GET /tasks/:id/result`) keeps its parsed `decision`. Reviews of a
+worktree are told that uncommitted changes are expected, because Wissel
+commits them when it lands the card.
 
 A card may name its `workstreamId`. Within a workstream a card's `key` is
 unique across all its projects. A workstream with open cards can't be

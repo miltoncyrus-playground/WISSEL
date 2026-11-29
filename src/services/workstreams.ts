@@ -114,6 +114,24 @@ export function workstreamProjectCheck(v: unknown, projectExists: (id: string) =
   };
 }
 
+/** What a projects change alters in what Wissel may do, in words: one
+ *  line per project and field. Empty when only other fields change. */
+export function workstreamPolicyChanges(before: WorkstreamProject[], after: WorkstreamProject[]): string[] {
+  const out: string[] = [];
+  const fields = ["role", "decider", "decideAlone", "mustAsk", "never"] as const;
+  const show = (v: unknown) => (Array.isArray(v) ? `[${v.join(", ")}]` : v === undefined ? "none" : String(v));
+  for (const p of after) {
+    const old = before.find((b) => b.projectId === p.projectId);
+    if (!old) {
+      out.push(`project ${p.projectId.slice(0, 8)} added as ${p.role}`);
+      continue;
+    }
+    for (const f of fields) if (JSON.stringify(old[f] ?? null) !== JSON.stringify(p[f] ?? null)) out.push(`${p.projectId.slice(0, 8)} ${f} ${show(old[f])} -> ${show(p[f])}`);
+  }
+  for (const b of before) if (!after.some((p) => p.projectId === b.projectId)) out.push(`project ${b.projectId.slice(0, 8)} removed`);
+  return out;
+}
+
 /** A new workstream's body, or (with `partial`) a PATCH, checked. */
 export function workstreamCheck(v: unknown, projectExists: (id: string) => boolean, partial = false): { ok: true; input: Partial<WorkstreamInput> } | { ok: false; error: string } {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return { ok: false, error: "body must be a workstream object" };

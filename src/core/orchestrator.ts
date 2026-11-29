@@ -396,6 +396,10 @@ export async function finishResult(
  * undefined, or `"diff"`) gets a byte-identical body to today — see
  * docs/SDD-mcp-orchestration.md §3.4.
  */
+/** Added to every review of a worktree. */
+export const REVIEW_WORKTREE_NOTE =
+  '\n\n---\nReview the worktree as it is: committed and uncommitted changes alike (git diff against the base, plus untracked files). Uncommitted changes are expected, because Wissel commits the worktree when it lands the card. Never ask for a commit, and never count "not committed" as a finding.';
+
 async function spawnReviewerTask(board: Board, implementerTask: TaskCard, result: TaskResult, implementerAgent: AgentDef, runner?: CommandRunner | MergeContext): Promise<void> {
   const reviewLineageId = implementerTask.reviewLineageId ?? implementerTask.id;
   const reviewed =
@@ -406,9 +410,14 @@ async function spawnReviewerTask(board: Board, implementerTask: TaskCard, result
   // a required change needs (the verdict's `grants`) instead of pushing
   // back for work that can't be done without it (2026-10-11: "Wissel app
   // 5/6" looped 5 rounds on a fixture script it was never allowed to run).
-  const body = result.permissionDenials?.length
+  const refused = result.permissionDenials?.length
     ? `${reviewed}\n\n---\nThe implementer was refused only these commands on this attempt: ${result.permissionDenials.join(", ")}. Its other commands ran normally; do not conclude that nothing ran.`
     : reviewed;
+  // The implementer's changes are usually uncommitted: Wissel commits the
+  // worktree itself when it lands the card (stageChangedPaths, explicit
+  // paths). Reviewers kept asking for a commit the implementer can't make
+  // (2026-11-28: S5 of the Settings tab looped five rounds on it).
+  const body = result.worktree ? `${refused}${REVIEW_WORKTREE_NOTE}` : refused;
   const common = {
     labels: ["review"],
     repo: result.worktree?.path ?? implementerTask.repo,
