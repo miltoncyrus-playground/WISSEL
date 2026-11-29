@@ -9,7 +9,7 @@ import { DecisionStore, type Decision } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
 import { HarnessPool } from "../src/core/harness-pool.ts";
 import type { Project, TaskCard } from "../src/core/types.ts";
-import { buildBriefing, claudeTrustsFolder, CoordinatorSessionHost, CoordinatorSessionStore, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
+import { buildBriefing, claudeTrustsFolder, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
 
 // docs/SDD-coordinator-session.md §4.1, §6, card 1: the session host,
 // driven by the multi-turn stand-in claude. No model is called.
@@ -158,6 +158,70 @@ describe("turns", () => {
     expect(t.host.queued(t.ws.id)).toEqual(["hello"]);
     await waitFor(() => t.results.length === 2);
     expect(t.userTurns()[1]).toBe("hello");
+  });
+});
+
+describe("events and owner messages (card 3)", () => {
+  test("events arriving within the batch window go as one turn; a later one goes as its own", async () => {
+    const t = setup({ deps: { batchMs: 300 } });
+    await t.host.start(t.ws.id);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    t.host.sendEvent(t.ws.id, "- card.review one");
+    await Bun.sleep(50);
+    t.host.sendEvent(t.ws.id, "- card.review two");
+    t.host.sendEvent(t.ws.id, "- pr.merged three");
+    expect(t.host.pendingEvents(t.ws.id)).toHaveLength(3);
+    expect(t.userTurns()).toHaveLength(1);
+    await waitFor(() => t.results.length === 2, 5000, "the batch's result");
+    expect(t.userTurns()[1]).toBe(`${EVENTS_HEADER}\n- card.review one\n- card.review two\n- pr.merged three`);
+    t.host.sendEvent(t.ws.id, "- card.failed four");
+    await waitFor(() => t.results.length === 3, 5000, "the second batch's result");
+    expect(t.userTurns()[2]).toBe(`${EVENTS_HEADER}\n- card.failed four`);
+    expect(t.userTurns()).toHaveLength(3);
+    expect(EVENT_BATCH_MS).toBe(5000);
+  });
+
+  test("an owner message is marked as the owner's, after the events already waiting", async () => {
+    const t = setup({ deps: { batchMs: 60_000 } });
+    await t.host.start(t.ws.id);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    t.host.sendEvent(t.ws.id, "- card.review one");
+    expect(await t.host.sendOwnerMessage(t.ws.id, "Hold the checkout cards until Monday.")).toEqual({ ok: true });
+    expect(t.host.pendingEvents(t.ws.id)).toEqual([]);
+    await waitFor(() => t.results.length === 3, 5000, "both turns' results");
+    // The waiting event went straight away as its own turn; the owner's
+    // message waited for it and went next.
+    expect(t.userTurns().slice(1)).toEqual([`${EVENTS_HEADER}\n- card.review one`, `${OWNER_MESSAGE_HEADER}\nHold the checkout cards until Monday.`]);
+  });
+
+  test("sendTurn goes unbatched after the events waiting, and reports a failed session", async () => {
+    const t = setup({ deps: { batchMs: 60_000 } });
+    await t.host.start(t.ws.id);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    t.host.sendEvent(t.ws.id, "- card.review one");
+    expect(await t.host.sendTurn(t.ws.id, "Decision: triage-red, for card c1.")).toEqual({ ok: true });
+    expect(t.host.pendingEvents(t.ws.id)).toEqual([]);
+    await waitFor(() => t.results.length === 3, 5000, "both turns' results");
+    expect(t.userTurns().slice(1)).toEqual([`${EVENTS_HEADER}\n- card.review one`, "Decision: triage-red, for card c1."]);
+    await t.host.stop(t.ws.id);
+    t.store.update(t.ws.id, { state: "failed", lastError: "crashed" });
+    const r = await t.host.sendTurn(t.ws.id, "Decision: triage-red, for card c2.");
+    expect(r.ok).toBe(false);
+  });
+
+  test("in use while starting, live or idle; not when never started, stopped or failed", async () => {
+    const t = setup();
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    await t.host.start(t.ws.id);
+    expect(t.host.inUse(t.ws.id)).toBe(true);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    expect(t.host.inUse(t.ws.id)).toBe(true);
+    await t.host.stop(t.ws.id);
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    t.store.update(t.ws.id, { state: "idle" });
+    expect(t.host.inUse(t.ws.id)).toBe(true);
+    t.store.update(t.ws.id, { state: "failed" });
+    expect(t.host.inUse(t.ws.id)).toBe(false);
   });
 });
 

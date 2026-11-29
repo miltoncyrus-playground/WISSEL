@@ -129,7 +129,8 @@ export function parseDecision(raw: string, expected?: DecisionKind): DecisionOut
   return null;
 }
 
-const SCHEMA: Record<ImplementedKind, string> = {
+/** Each kind's output contract (also the session's triage turn, inbox.ts). */
+export const SCHEMA: Record<ImplementedKind, string> = {
   "plan-batch": '{"kind": "plan-batch", "cards": [{"key": "A5", "title": "...", "body": "...", "labels": ["code"], "files": ["src/..."], "waitsFor": []}]}  (1 to 10 cards; labels route the card: "code" for code work, "docs" for docs)',
   "decide-default": '{"kind": "decide-default", "text": "the default you would take", "alternative": "the other reasonable choice", "lean": "why the default"}',
   "triage-red": '{"kind": "triage-red", "verdict": "retry" | "fix-round" | "spec-question", "reason": "..."}',
@@ -137,7 +138,8 @@ const SCHEMA: Record<ImplementedKind, string> = {
   "read-owner-comments": '{"kind": "read-owner-comments", "answers": [{"comment": "the comment, quoted short", "answer": "..."}], "followUps": [{"title": "...", "body": "..."}]}  (at most 20 answers and 10 follow-ups; at least one of either)',
 };
 
-const ASK: Record<ImplementedKind, string> = {
+/** What each kind asks the decider. */
+export const ASK: Record<ImplementedKind, string> = {
   "plan-batch": "There are free slots and few ready cards. Propose the next small cards for this workstream, each one concern and at most a day's work, in the order they should run.",
   "decide-default": "An open question has no answer. Pick the default a careful engineer would take, name the alternative, and say why.",
   "triage-red": "The gates are red after their one retry. Decide: retry (a flaky or infrastructure failure), fix-round (the work is wrong; say what to fix), or spec-question (the brief can't be met as written).",
