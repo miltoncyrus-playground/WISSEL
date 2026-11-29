@@ -238,9 +238,19 @@ export function remoteControlSessionName(task: Pick<TaskCard, "title">): string 
  * on both harness accounts.
  */
 export function remoteControlStdin(prompt: string, name: string): string {
-  const control = { type: "control_request", request_id: REMOTE_CONTROL_REQUEST_ID, request: { subtype: "remote_control", enabled: true, name } };
-  const user = { type: "user", message: { role: "user", content: prompt } };
-  return `${JSON.stringify(control)}\n${JSON.stringify(user)}\n`;
+  return `${remoteControlRequestLine(name)}${userTurnLine(prompt)}`;
+}
+
+/** The `remote_control` control request as one stream-json stdin line.
+ *  Shared with the coordinator session host, which sends it before its
+ *  briefing (src/services/coordinator-session.ts). */
+export function remoteControlRequestLine(name: string): string {
+  return `${JSON.stringify({ type: "control_request", request_id: REMOTE_CONTROL_REQUEST_ID, request: { subtype: "remote_control", enabled: true, name } })}\n`;
+}
+
+/** One user turn as one stream-json stdin line. */
+export function userTurnLine(text: string): string {
+  return `${JSON.stringify({ type: "user", message: { role: "user", content: text } })}\n`;
 }
 
 /**
