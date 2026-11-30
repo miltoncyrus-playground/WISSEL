@@ -10,10 +10,11 @@
 // the coordinator token into the process env when a process starts,
 // revoking it when the process stops. Card 3 routes inbox events
 // (batched over EVENT_BATCH_MS) and owner messages to a session in use.
-// The transcript store (card 4), and the mode, spend cap, sign-in rule
-// and context refresh (card 6) come later. Until then nothing in the
-// server starts a session (start is card 4); the host is driven by its
-// own tests.
+// Card 4 records every input, stream-json message and state change in
+// the transcript (coordinator-transcript.ts), adds each result's cost to
+// spendTodayUsd, and the server's start, stop and restart routes drive
+// it. The mode, spend cap, sign-in rule and context refresh (card 6)
+// come later.
 import type { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -23,6 +24,7 @@ import { harnessLimitOf } from "../core/harness-limit.ts";
 import { onShutdown, trackChild } from "../executors/child-processes.ts";
 import { REMOTE_CONTROL_REQUEST_ID, remoteControlRequestLine, userTurnLine } from "../executors/claude-cli.ts";
 import type { Board } from "./board.ts";
+import { StreamTranscriber, type CoordinatorTranscript, type NewTranscriptEntry } from "./coordinator-transcript.ts";
 import type { Decision } from "./decisions.ts";
 import type { NewOwnerTask, OwnerTask } from "./owner-tasks.ts";
 import type { Workstream } from "./workstreams.ts";
@@ -341,6 +343,9 @@ export interface CoordinatorSessionDeps {
   mcpServerCommand?: string[];
   /** A `note` tool call: a transcript line once card 4's store exists. */
   onNote?: (workstreamId: string, text: string) => void;
+  /** Where every input, stream-json message and state change is kept
+   *  (card 4). Unset: nothing is kept. */
+  transcript?: CoordinatorTranscript;
   isTrusted?: (folder: string, harness: Harness) => Promise<boolean>;
   instructions?: () => Promise<string>;
   spawn?: SessionSpawner;
@@ -371,6 +376,11 @@ interface Live {
   errorText: string;
   /** Revokes this process's coordinator token. */
   revoke?: () => void;
+  /** This process's stream-json as transcript entries. */
+  transcriber: StreamTranscriber;
+  /** The process's total_cost_usd at its last result: claude reports a
+   *  running total, so each result adds only what is new. */
+  costSeen: number;
 }
 
 export type StartOutcome = { ok: true } | { ok: false; error: string };
@@ -446,6 +456,7 @@ export class CoordinatorSessionHost {
   /** One inbox event's text. Events arriving within the batch window
    *  (EVENT_BATCH_MS from the first) go to the session as one turn. */
   sendEvent(workstreamId: string, text: string): void {
+    this.record(workstreamId, { kind: "event", text });
     const batch = this.eventBatches.get(workstreamId);
     if (batch) {
       batch.texts.push(text);
@@ -463,13 +474,19 @@ export class CoordinatorSessionHost {
    *  session reads them in the order they came, then the message, marked
    *  as the owner's. */
   sendOwnerMessage(workstreamId: string, text: string): Promise<StartOutcome> {
-    return this.sendTurn(workstreamId, `${OWNER_MESSAGE_HEADER}\n${text}`);
+    if (this.row(workstreamId).state !== "failed") this.record(workstreamId, { kind: "owner", text });
+    return this.turn(workstreamId, `${OWNER_MESSAGE_HEADER}\n${text}`);
   }
 
   /** A turn of its own, not batched: events already waiting go first,
    *  then the text. The caller sees whether it was sent (triage-red falls
    *  back to a decision card when it wasn't). */
-  async sendTurn(workstreamId: string, text: string): Promise<StartOutcome> {
+  sendTurn(workstreamId: string, text: string): Promise<StartOutcome> {
+    if (this.row(workstreamId).state !== "failed") this.record(workstreamId, { kind: "event", text, data: { turn: true } });
+    return this.turn(workstreamId, text);
+  }
+
+  private async turn(workstreamId: string, text: string): Promise<StartOutcome> {
     const events = this.flushEvents(workstreamId);
     const sent = await this.send(workstreamId, text);
     await events;
@@ -559,8 +576,21 @@ export class CoordinatorSessionHost {
   private setRow(workstreamId: string, patch: Partial<Omit<CoordinatorSessionRow, "workstreamId">>): CoordinatorSessionRow {
     const before = this.deps.store.get(workstreamId)?.state;
     const row = this.deps.store.update(workstreamId, patch);
-    if (row.state !== before) this.emit({ workstreamId, kind: "state", row });
+    if (row.state !== before) {
+      this.record(workstreamId, { kind: "system", text: `Session ${row.state}${row.lastError && (row.state === "failed" || row.state === "starting" || row.state === "stopped") ? `: ${row.lastError}` : ""}`, data: { state: row.state } });
+      this.emit({ workstreamId, kind: "state", row });
+    }
     return row;
+  }
+
+  /** One transcript line (card 4). A failing store never stops the session. */
+  private record(workstreamId: string, entry: NewTranscriptEntry): void {
+    if (!this.deps.transcript) return;
+    try {
+      this.deps.transcript.append(workstreamId, entry);
+    } catch (err) {
+      this.log(`coordinator session ${workstreamId}: transcript entry not kept: ${(err as Error).message}`);
+    }
   }
 
   private revokeToken(live: Live): void {
@@ -652,7 +682,7 @@ export class CoordinatorSessionHost {
     // without credentials, so no token from the server's own env leaks in.
     const env = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: workstreamId, ...(this.deps.extraEnv ?? {}) };
 
-    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", ...(creds?.ok ? { revoke: creds.revoke } : {}) };
+    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", transcriber: new StreamTranscriber(), costSeen: 0, ...(creds?.ok ? { revoke: creds.revoke } : {}) };
     let proc: SessionProcess;
     try {
       proc = (this.deps.spawn ?? spawnSessionProcess)(cmd, {
@@ -679,6 +709,7 @@ export class CoordinatorSessionHost {
 
     proc.write(remoteControlRequestLine(`wissel coordinator: ${ws.name}`.slice(0, 80)));
     if (briefing) {
+      this.record(workstreamId, { kind: "system", text: "Briefing sent: a fresh session, briefed from the board", data: { briefing } });
       live.busy = true;
       live.inFlight = briefing;
       live.briefing = true;
@@ -718,6 +749,7 @@ export class CoordinatorSessionHost {
 
   private onMessage(workstreamId: string, live: Live, msg: unknown): void {
     if (this.live.get(workstreamId) !== live) return;
+    for (const entry of live.transcriber.feed(msg)) this.record(workstreamId, entry);
     this.emit({ workstreamId, kind: "message", message: msg });
     const m = msg as { type?: unknown; subtype?: unknown; session_id?: unknown; is_error?: unknown; result?: unknown; usage?: Record<string, unknown>; response?: { subtype?: unknown; request_id?: unknown; error?: unknown; response?: { session_url?: unknown } } };
     if (m.type === "system" && m.subtype === "init" && typeof m.session_id === "string" && m.session_id) {
@@ -742,6 +774,14 @@ export class CoordinatorSessionHost {
     const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
     // The prompt size of the turn's last call: what the next turn starts from.
     const contextTokens = m.usage ? n(m.usage.input_tokens) + n(m.usage.cache_read_input_tokens) + n(m.usage.cache_creation_input_tokens) : undefined;
+    // total_cost_usd is the process's running total; a smaller one than
+    // seen means a new count, all of it new.
+    const total = (m as { total_cost_usd?: unknown }).total_cost_usd;
+    let spent = 0;
+    if (typeof total === "number" && Number.isFinite(total) && total >= 0) {
+      spent = total >= live.costSeen ? total - live.costSeen : total;
+      live.costSeen = total;
+    }
     live.busy = false;
     live.inFlight = undefined;
     live.briefing = false;
@@ -751,6 +791,7 @@ export class CoordinatorSessionHost {
       lastTurnAt: this.clock().toISOString(),
       ...(typeof m.session_id === "string" && m.session_id ? { sessionId: m.session_id } : {}),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(spent > 0 ? { spendTodayUsd: this.row(workstreamId).spendTodayUsd + spent } : {}),
     });
     this.pump(workstreamId, live);
     if (!live.busy) this.armIdle(workstreamId, live);
@@ -783,6 +824,7 @@ export class CoordinatorSessionHost {
     // shutdown or crash. The next process gets a fresh one.
     this.revokeToken(live);
     if (live.idleTimer) clearTimeout(live.idleTimer);
+    for (const entry of live.transcriber.flush()) this.record(workstreamId, entry);
     if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
     if (live.inFlight !== undefined && !live.briefing) {
       // Not answered: it goes again with the next turn. A briefing never
