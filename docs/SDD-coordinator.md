@@ -270,8 +270,11 @@ this the hard way).
 
 ### 4.4 Decision cards
 
-Judgment runs as short-lived cards, never as a long-running session.
-Each kind has a template and a JSON output schema:
+Judgment runs in the workstream's coordinator session when its mode is
+`session`, else as short-lived cards. The session decides through the
+same gated actions, so the rules below hold either way
+(`docs/SDD-coordinator-session.md`). Each kind has a template and a JSON
+output schema:
 
 | Kind | Trigger | Output |
 | --- | --- | --- |
@@ -493,7 +496,9 @@ confirm (`src/services/pending-actions.ts`), scoped to the workstream.
   the channel was last read, quiet hours.
 - Conversation: owner messages and replies, mixed with structured items:
   status lines, decisions with Flip, owner tasks with tick-boxes and a
-  Done that runs the task's `check`, plans that start unless held.
+  Done that runs the task's `check`, plans that start unless held. When
+  the workstream's mode is `session`, the Conversation tab is the
+  session's chat (`docs/SDD-coordinator-session.md` §4.5).
 - Decisions tab: `Decision` records, with Flip (takes the alternative and
   posts it to the channel).
 - Log tab: the channel entries, the decider's included.

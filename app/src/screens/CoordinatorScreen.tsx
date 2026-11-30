@@ -8,11 +8,13 @@
 // - Settings: roles, duties and Shadow. Each change shows the server's own
 //   confirm text first, and only "Confirm" sends it.
 //
-// When the workstream uses a coordinator session
+// When the workstream's coordinator mode is `session`
 // (docs/SDD-coordinator-session.md §4.5), the Conversation tab is its
 // chat: the session's header (state, spend, context, Remote Control, Stop
 // and Restart), the transcript as it streams, then the message box, the
-// planned cards and the owner tasks. Without one it is as above.
+// planned cards and the owner tasks. In mode `cards` it is as above. On a
+// board with a session host, the tab first says which judgment runs (the
+// session, or decision cards and why: §4.6) and switches the mode.
 import { useCallback, useEffect, useState } from "react";
 import {
   chatItems,
@@ -22,14 +24,18 @@ import {
   fetchWindow,
   fetchWorkstreams,
   followSession,
+  judgmentLine,
   lastSeq,
   mergeEntries,
   post,
   sendSessionMessage,
   sessionControl,
   sessionUsage,
+  setCoordinatorMode,
   usesSession,
   type ChatItem,
+  type CoordinatorMode,
+  type Judgment,
   type SessionData,
   type SessionRow,
   type WindowData,
@@ -87,6 +93,23 @@ export interface WindowActions {
   /** The coordinator session's Stop and Restart (session SDD §4.5). */
   onSessionStop?: () => void;
   onSessionRestart?: () => void;
+  /** The workstream's coordinator mode (session SDD §4.4, §4.6). */
+  onMode?: (mode: CoordinatorMode) => void;
+}
+
+/** Which judgment runs now (the session or decision cards, and why
+ *  cards), and the mode switch. Shown on a board with a session host. */
+export function JudgmentBar({ ws, judgment, onMode }: { ws: Workstream; judgment?: Judgment; onMode?: (mode: CoordinatorMode) => void }) {
+  const mode: CoordinatorMode = ws.coordinator?.mode === "session" ? "session" : "cards";
+  const j: Judgment = judgment ?? (mode === "session" ? { runsOn: "session" } : { runsOn: "cards", reason: "the workstream is set to decision cards" });
+  return (
+    <div className={`ws-judgment ws-judgment-${j.runsOn}`} role="group" aria-label="Judgment">
+      <span className="ws-judgment-line">{judgmentLine(j)}</span>{" "}
+      <button type="button" onClick={() => onMode?.(mode === "session" ? "cards" : "session")}>
+        {mode === "session" ? "Use decision cards" : "Use the coordinator session"}
+      </button>
+    </div>
+  );
 }
 
 const STATE_LABEL: Record<SessionRow["state"], string> = { live: "Live", idle: "Idle", starting: "Starting", stopped: "Stopped", failed: "Failed" };
@@ -312,6 +335,7 @@ export function WorkstreamWindow({ data, tab, projectName, actions, status, sess
         ))}
       </div>
       <div role="tabpanel" aria-label={TABS.find((t) => t.id === tab)!.label}>
+        {tab === "conversation" && session ? <JudgmentBar ws={ws} judgment={session.judgment} onMode={actions.onMode} /> : null}
         {tab === "conversation" && chat && (
           <>
             <SessionHeader row={chat.row} capUsd={ws.coordinator?.dailySpendUsd ?? DEFAULT_DAILY_SPEND_USD} onStop={actions.onSessionStop} onRestart={actions.onSessionRestart} />
@@ -428,6 +452,16 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
   const [status, setStatus] = useState<string | undefined>();
   const [session, setSession] = useState<SessionData | undefined>();
 
+  /** Which judgment runs, and the row, as the server has them now. */
+  const refreshJudgment = useCallback((id: string) => {
+    fetchSession(id).then(
+      (s) => {
+        if (s) setSession((cur) => (cur ? { ...cur, row: s.row, judgment: s.judgment } : cur));
+      },
+      () => undefined,
+    );
+  }, []);
+
   const load = useCallback(() => {
     if (!workstreamId) {
       fetchWorkstreams().then(setList, (e: unknown) => setError(String(e)));
@@ -452,7 +486,12 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
         if (typeof EventSource === "undefined") return;
         stop = followSession(workstreamId, lastSeq(s.entries), {
           entry: (e) => setSession((cur) => (cur ? { ...cur, entries: mergeEntries(cur.entries, [e]) } : cur)),
-          state: (row) => setSession((cur) => (cur ? { ...cur, row } : cur)),
+          // A state change can move judgment between the session and
+          // cards (§4.6): the server says which, so ask it again.
+          state: (row) => {
+            setSession((cur) => (cur ? { ...cur, row } : cur));
+            if (!gone) refreshJudgment(workstreamId);
+          },
         });
       },
       () => undefined,
@@ -461,7 +500,7 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
       gone = true;
       stop?.();
     };
-  }, [workstreamId]);
+  }, [workstreamId, refreshJudgment]);
 
   const control = async (what: "stop" | "restart") => {
     if (!workstreamId) return;
@@ -470,6 +509,13 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
     const row = r.kind === "done" ? (r.body as { row?: SessionRow }).row : undefined;
     if (row) setSession((cur) => (cur ? { ...cur, row } : cur));
     if (r.kind === "error") setError(r.message);
+    refreshJudgment(workstreamId);
+  };
+
+  const setMode = async (mode: CoordinatorMode) => {
+    if (!workstreamId) return;
+    await write(() => setCoordinatorMode(workstreamId, mode));
+    refreshJudgment(workstreamId);
   };
 
   const write = async (first: () => Promise<WriteResult>, confirmed?: () => Promise<WriteResult>) => {
@@ -496,6 +542,7 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
         actions={{
           onSessionStop: () => void control("stop"),
           onSessionRestart: () => void control("restart"),
+          onMode: (mode) => void setMode(mode),
           onStatus: () =>
             void fetch(`/workstreams/${w}/digest`)
               .then((r) => r.json() as Promise<{ text?: string }>)

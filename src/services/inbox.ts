@@ -278,10 +278,10 @@ export function prInboxEvents(e: PrChangedEvent, workstreamId?: string): NewInbo
 /** What the inbox and the messages route need from the session host
  *  (CoordinatorSessionHost implements it). */
 export interface SessionInbox {
-  /** Whether the workstream's session is in use: configured or live.
-   *  Until `coordinator.mode` (card 6), that is the host's own reading
-   *  of its row, so a workstream that never had a session stays on
-   *  decision cards exactly as before. */
+  /** Whether the workstream's judgment runs in its session now: its
+   *  `coordinator.mode` is `session` and the session isn't failed,
+   *  stopped or over its cap, with a claude-cli harness free (§4.6).
+   *  Otherwise decision cards run, exactly as before. */
   inUse(workstreamId: string): boolean;
   /** One event's text, batched with the others arriving within the
    *  host's batch window into one turn. */

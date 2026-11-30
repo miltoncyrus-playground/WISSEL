@@ -777,6 +777,8 @@ a.result-text:hover { text-decoration: underline; }
 .ws-session-usage { color: var(--muted, #666); }
 .ws-session-controls { display: inline-flex; gap: 6px; margin-left: auto; }
 .ws-session-error { flex-basis: 100%; margin: 0; color: var(--danger, #b00020); }
+.ws-judgment { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 8px; color: var(--muted, #666); }
+.ws-judgment-cards .ws-judgment-line { font-style: italic; }
 .ws-chat { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .ws-chat time { color: var(--muted, #666); font-size: 0.85em; margin-right: 6px; }
 .ws-chat-assistant .ws-chat-md > :first-child { margin-top: 0; }

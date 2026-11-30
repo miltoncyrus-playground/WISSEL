@@ -14,6 +14,7 @@ import { InstanceSettings } from "../src/services/instance-settings.ts";
 import { planHoldMinutes, planStartsAt } from "../src/services/plan-hold.ts";
 import { everyInterval, restartable, type LiveSettingsSource, type RestartableTimer } from "../src/services/restartable.ts";
 import { TelemetryLog } from "../src/services/telemetry.ts";
+import { TICK_MS as COORDINATOR_TICK_MS } from "../src/services/coordinator-session.ts";
 
 // docs/SDD-settings-tab.md §4.3 and §7, build plan item 4: every background
 // job and coordinator timer is restartable. Changing its interval re-arms
@@ -307,6 +308,8 @@ describe("createApp's fixed options and start-up env still win", () => {
     // The PR watcher is off; the executor's flush and the digests (60 s each) arm.
     expect(live(60_000)).toBe(2);
     expect(live(15 * 60_000)).toBe(1);
+    // The coordinator session's clock (its UTC rollover and 04:00 fresh start).
+    expect(live(COORDINATOR_TICK_MS)).toBe(1);
     expect(diff(() => settings.set("channelIntervalMs", 120_000, "u-owner"))).toEqual({ armed: [120_000], cleared: [15 * 60_000] });
     expect(diff(() => settings.set("prWatch", true, "u-owner"))).toEqual({ armed: [60_000], cleared: [] });
   });
@@ -318,6 +321,7 @@ describe("createApp's fixed options and start-up env still win", () => {
     createApp(board, await Registry.load(), undefined, { instanceSettings: settings, prWatch: false });
     expect(live(60_000)).toBe(0);
     expect(live(15 * 60_000)).toBe(1);
+    expect(live(COORDINATOR_TICK_MS)).toBe(0);
   });
 
   test("with no store, the jobs stay off unless an option turns them on", async () => {

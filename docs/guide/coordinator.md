@@ -21,6 +21,8 @@ the workstream's rules allow.
   **decision cards** (plan the next cards, pick a default for an open
   question, triage red checks, resolve a conflict, answer the owner's
   comments). A decider only proposes. What happens is one gated action.
+  A workstream can instead run a live **coordinator session** you can
+  talk to; it acts through the same gate.
 - **Gates everything.** Each action goes through the **policy gate**,
   which allows it, asks the decider, asks the owner, queues it for
   quiet hours, or denies it. The first matching rule wins:
@@ -115,7 +117,7 @@ The rest of this page is the full reference, section by section.
 
 A workstream is one piece of team work across projects (`POST
 /workstreams {name, ticket?, spec?, projects, channel?, chat?,
-quietHours?, digests?}`; `GET`, `PATCH` and `DELETE` on
+quietHours?, digests?, coordinator?}`; `GET`, `PATCH` and `DELETE` on
 `/workstreams/:id`). A project is in at most one workstream. Each
 project in it has:
 - a `role`:
@@ -253,6 +255,72 @@ A `follow` project turns the same answer into a question for its decider.
 A workstream card whose PR checks go red starts a `triage-red` on its
 own. `POST /workstreams/:id/decisions/start {kind, context, projectId?,
 subjectId?}` starts one by hand.
+
+## The coordinator session
+
+A workstream can run its judgment in one long-lived Claude session
+instead of decision cards (`docs/SDD-coordinator-session.md`). It gets
+the workstream's events and your messages as turns, answers in the
+coordinator window as it streams, and remembers the conversation. It
+acts only through Wissel's tools, and every action it proposes goes
+through the policy gate, so the rules above hold either way. Polling,
+landing, PR watching, digests and claims stay in code.
+
+**Turning it on:**
+1. Turn sign-in on (`WISSEL_AUTH=tokens`, see
+   `docs/guide/sign-in-and-permissions.md`). Without it, anyone who can
+   reach the board could type to the session, so start refuses and says
+   why.
+2. Set the workstream's mode: `PATCH /workstreams/:id {"coordinator":
+   {"mode": "session"}}`, or **Use the coordinator session** in the
+   window. It needs `policy.edit` on the workstream and is a policy
+   revision. The mode defaults to `cards`.
+3. Trust the session's workspace once: `cd
+   ~/.wissel/coordinator/<workstreamId> && claude`, accept the trust
+   dialog, then `/exit`. Start raises an owner task with the exact
+   command when it's missing.
+4. Start it: **Restart** in the window, or `POST
+   /workstreams/:id/session/start`.
+
+It runs on the first enabled `claude-cli` harness. With no turn for 10
+minutes it exits, and the next event or message resumes it with
+`--resume`, so waiting costs nothing.
+
+**When decision cards run instead.** Cards take over, exactly as
+before, when:
+- the mode is `cards`;
+- the session is `failed` (three crashes in a row; an owner task says
+  so) or stopped;
+- it reached today's spend cap;
+- no `claude-cli` harness is free.
+
+The Conversation tab says which one is in use, and why when it's cards.
+Restart brings a failed or stopped session back.
+
+**Spend cap.** `coordinator.dailySpendUsd` (default 5, at most 1000)
+caps what the session spends in a UTC day. When it's reached, the
+session stops for the day, cards take over, and an owner task says so.
+It's back after UTC midnight. To go on the same day, raise the cap
+(`PATCH /workstreams/:id {"coordinator": {"mode": "session",
+"dailySpendUsd": 10}}`) and Restart. A PATCH with only `mode` keeps the
+cap already set.
+
+**Fresh starts.** The session starts fresh, with a new briefing from the
+board and no `--resume`, when:
+- the last turn's context passes 70% of the model's window (200k
+  tokens, or 1M for a `[1m]` model);
+- or at 04:00 in the workstream's timezone each day. That's its quiet
+  hours' timezone, else its first digest's, else UTC. A session idle at
+  04:00 only forgets its session id, so its next input starts fresh.
+
+The transcript keeps the history, and the board keeps the state.
+
+**Routes.** `GET /workstreams/:id/session` returns the row, the last
+200 transcript entries and `judgment` (`{runsOn: "session"}` or
+`{runsOn: "cards", reason}`). `GET .../session/stream` follows the
+transcript (SSE). `POST .../session/messages {text}`, `.../start`,
+`.../stop` and `.../restart` need `policy.edit`. Setting the mode back
+to `cards` stops a running session.
 
 ## The decisions channel
 
@@ -399,10 +467,16 @@ The dock remembers whether it is open and which window it showed. It lists the
 workstreams, and each one's window (`#/coordinator/<id>`) has a header:
 each project's role and decider, Shadow, the channel, chat and quiet
 hours. It then has four tabs:
-- **Conversation:** planned cards that haven't started, each with Hold
-  or Release; what reached the inbox; your messages (Send); and open
-  owner tasks with their steps as tick-boxes and a Done that runs the
-  task's check.
+- **Conversation:** first, which judgment runs (the session, or
+  decision cards and why), with a switch between the two modes. In
+  mode `cards`: planned cards that haven't started, each with Hold or
+  Release; what reached the inbox; your messages (Send); and open owner
+  tasks with their steps as tick-boxes and a Done that runs the task's
+  check. In mode `session` it is the session's chat:
+  - a header with the state, today's spend against the cap, context
+    use, the "open in Claude" link, Stop and Restart;
+  - the transcript as it streams, with each tool call's gate verdict;
+  - then the message box, the planned cards and the owner tasks.
 - **Decisions:** each decision with Flip.
 - **Log:** the channel outbox and the gate's decisions.
 - **Settings:** each project's role, each duty's owner, and Shadow. A

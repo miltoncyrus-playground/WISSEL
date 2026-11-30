@@ -10,7 +10,10 @@ import { SqliteBoard } from "../src/services/board.ts";
 import { WorkstreamStore } from "../src/services/workstreams.ts";
 import { DecisionStore } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
-import { CoordinatorSessionHost, CoordinatorSessionStore, OWNER_MESSAGE_HEADER } from "../src/services/coordinator-session.ts";
+import { CoordinatorSessionHost, CoordinatorSessionStore, OWNER_MESSAGE_HEADER, SIGN_IN_REQUIRED } from "../src/services/coordinator-session.ts";
+import { AuthorizationLog, withAuthorizationRecords } from "../src/services/authorization.ts";
+import { PolicyRevisions } from "../src/services/policy-revision.ts";
+import { requirementFor } from "../src/services/permissions.ts";
 import { CoordinatorTranscript, PROPOSE_ACTION_TOOL, StreamTranscriber, TRANSCRIPT_PAGE, type TranscriptEntry } from "../src/services/coordinator-transcript.ts";
 
 // docs/SDD-coordinator-session.md §3, §4.4, §5, §6, card 4: the transcript
@@ -136,7 +139,7 @@ function hostSetup(script: unknown) {
   writeFileSync(scriptPath, JSON.stringify(script));
   const board = new SqliteBoard();
   const workstreams = new WorkstreamStore(board.db);
-  const created = workstreams.create({ name: "Checkout", projects: [] });
+  const created = workstreams.create({ name: "Checkout", projects: [], coordinator: { mode: "session" } });
   if (!created.ok) throw new Error(created.error);
   return { dir, board, workstreams, wsId: created.workstream.id, extraEnv: { FAKE_CLAUDE_LOG: join(dir, "claude.log"), FAKE_CLAUDE_SCRIPT: scriptPath } };
 }
@@ -165,6 +168,8 @@ describe("the host keeps the transcript", () => {
       isTrusted: async () => true,
       instructions: async () => "STANDING INSTRUCTIONS",
       transcript,
+      signIn: () => true,
+      tickMs: 0,
       log: () => {},
     });
     cleanups.push(() => host.dispose());
@@ -220,12 +225,12 @@ function appSetup(script: unknown = {}) {
   const s = hostSetup(script);
   const app = createApp(s.board, Registry.from([]), undefined, {
     harnesses: HarnessPool.from([{ id: "h1", tool: "claude-cli", label: "Main", enabled: true }]),
-    coordinatorSessionDeps: { homeDir: s.dir, command: [process.execPath, STAND_IN], extraEnv: s.extraEnv, isTrusted: async () => true, instructions: async () => "STANDING INSTRUCTIONS", log: () => {} },
+    coordinatorSessionDeps: { homeDir: s.dir, command: [process.execPath, STAND_IN], extraEnv: s.extraEnv, isTrusted: async () => true, instructions: async () => "STANDING INSTRUCTIONS", signIn: () => true, tickMs: 0, log: () => {} },
   });
   const call = async (method: string, path: string) => {
     const r = await app(new Request(`http://x${path}`, { method }));
     const text = await r.text();
-    return { status: r.status, body: (text ? JSON.parse(text) : {}) as { row?: { workstreamId: string; state: string; sessionId?: string; spendTodayUsd: number }; entries?: TranscriptEntry[]; error?: string } };
+    return { status: r.status, body: (text ? JSON.parse(text) : {}) as { row?: { workstreamId: string; state: string; sessionId?: string; spendTodayUsd: number }; entries?: TranscriptEntry[]; error?: string; judgment?: { runsOn: string; reason?: string } } };
   };
   const base = `/workstreams/${s.wsId}/session`;
   cleanups.push(() => call("POST", `${base}/stop`));
@@ -273,7 +278,7 @@ async function readSse(res: Response, count: number, ms = 5000): Promise<{ entri
 describe("the session routes", () => {
   test("start runs the session; GET returns the row and the last entries; stop and restart", async () => {
     const t = appSetup();
-    expect((await t.call("GET", t.base)).body).toEqual({ row: { workstreamId: t.wsId, state: "stopped", spendTodayUsd: 0 }, entries: [] });
+    expect((await t.call("GET", t.base)).body).toEqual({ row: { workstreamId: t.wsId, state: "stopped", spendTodayUsd: 0 }, entries: [], judgment: { runsOn: "cards", reason: "the session is stopped; Restart it to go back to the session" } });
     const started = await t.call("POST", `${t.base}/start`);
     expect(started.status).toBe(200);
     expect(started.body.row!.state).toBe("starting");
@@ -294,13 +299,73 @@ describe("the session routes", () => {
 
   test("start refuses with the reason when it can't run; an unknown workstream is 404", async () => {
     const s = hostSetup({});
-    const app = createApp(s.board, Registry.from([]), undefined, { harnesses: HarnessPool.from([]), coordinatorSessionDeps: { homeDir: s.dir, log: () => {} } });
+    const app = createApp(s.board, Registry.from([]), undefined, { harnesses: HarnessPool.from([]), coordinatorSessionDeps: { homeDir: s.dir, signIn: () => true, tickMs: 0, log: () => {} } });
     const r = await app(new Request(`http://x/workstreams/${s.wsId}/session/start`, { method: "POST" }));
     expect(r.status).toBe(409);
     expect(((await r.json()) as { error: string }).error).toBe("no enabled claude-cli harness to run the coordinator session on");
     for (const [method, path] of [["GET", "/workstreams/nope/session"], ["GET", "/workstreams/nope/session/stream"], ["POST", "/workstreams/nope/session/start"], ["POST", "/workstreams/nope/session/stop"], ["POST", "/workstreams/nope/session/restart"]] as const) {
       expect((await app(new Request(`http://x${path}`, { method }))).status).toBe(404);
     }
+  });
+
+  test("card 6: start refuses without sign-in, and when the workstream is on cards, each saying why", async () => {
+    const s = hostSetup({});
+    const app = createApp(s.board, Registry.from([]), undefined, { harnesses: HarnessPool.from([{ id: "h1", tool: "claude-cli", label: "Main", enabled: true }]), coordinatorSessionDeps: { homeDir: s.dir, signIn: () => false, tickMs: 0, log: () => {} } });
+    const r = await app(new Request(`http://x/workstreams/${s.wsId}/session/start`, { method: "POST" }));
+    expect(r.status).toBe(409);
+    expect(((await r.json()) as { error: string }).error).toBe(SIGN_IN_REQUIRED);
+    s.workstreams.update(s.wsId, { coordinator: { mode: "cards" } });
+    const cards = await app(new Request(`http://x/workstreams/${s.wsId}/session/start`, { method: "POST" }));
+    expect(((await cards.json()) as { error: string }).error).toContain("set to decision cards");
+  });
+
+  test("card 6: PATCH {coordinator: {mode}} needs policy.edit, is a policy revision, is checked, and back to cards stops the session", async () => {
+    expect(requirementFor("PATCH", "/workstreams/w1")).toMatchObject({ needs: ["policy.edit"], place: "workstream" });
+    const t = appSetup();
+    const db = new Database(":memory:");
+    const log = new AuthorizationLog(db);
+    const policy = new PolicyRevisions(db);
+    const front = withAuthorizationRecords(t.app, log, { principalFor: () => "owner", policy });
+    const patch = (body: unknown) => front(new Request(`http://x/workstreams/${t.wsId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+
+    for (const bad of [{ mode: "both" }, { mode: "session", dailySpendUsd: 0 }, { mode: "session", dailySpendUsd: 5000 }, { mode: "session", extra: 1 }, "session"]) {
+      expect((await patch({ coordinator: bad })).status).toBe(400);
+    }
+    expect(policy.current()).toBe("r0");
+
+    const set = await patch({ coordinator: { mode: "session", dailySpendUsd: 12 } });
+    expect(set.status).toBe(200);
+    expect(((await set.json()) as { coordinator: unknown }).coordinator).toEqual({ mode: "session", dailySpendUsd: 12 });
+    expect(policy.current()).toBe("r1");
+    expect(policy.history()[0]).toMatchObject({ what: "PATCH /workstreams/:id", principalId: "owner" });
+
+    await t.call("POST", `${t.base}/start`);
+    await waitFor(async () => (await t.call("GET", t.base)).body.row!.state === "live", 5000, "live");
+    expect(((await t.call("GET", t.base)).body as { judgment?: unknown }).judgment).toEqual({ runsOn: "session" });
+
+    // {mode} alone keeps the cap; to cards stops the running session.
+    const back = await patch({ coordinator: { mode: "cards" } });
+    expect(((await back.json()) as { coordinator: unknown }).coordinator).toEqual({ mode: "cards", dailySpendUsd: 12 });
+    expect(policy.current()).toBe("r2");
+    const after = (await t.call("GET", t.base)).body as { row?: { state: string }; judgment?: unknown };
+    expect(after.row!.state).toBe("stopped");
+    expect(after.judgment).toEqual({ runsOn: "cards", reason: "the workstream is set to decision cards" });
+  });
+
+  test("card 6: with no free claude-cli harness or a failed session, an owner message is refused with the fallback's reason", async () => {
+    const s = hostSetup({});
+    const app = createApp(s.board, Registry.from([]), undefined, { harnesses: HarnessPool.from([]), coordinatorSessionDeps: { homeDir: s.dir, signIn: () => true, tickMs: 0, log: () => {} } });
+    const store = new CoordinatorSessionStore(s.board.db);
+    store.update(s.wsId, { state: "idle", sessionId: "s1" });
+    const send = async () => {
+      const r = await app(new Request(`http://x/workstreams/${s.wsId}/session/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "hi" }) }));
+      return { status: r.status, body: (await r.json()) as { error: string } };
+    };
+    expect(await send()).toEqual({ status: 409, body: { error: "this workstream runs on decision cards: no claude-cli harness is free" } });
+    store.update(s.wsId, { state: "failed", lastError: "claude exited 3" });
+    expect((await send()).body.error).toContain("the session is failed (claude exited 3)");
+    const got = (await (await app(new Request(`http://x/workstreams/${s.wsId}/session`))).json()) as { judgment: { runsOn: string } };
+    expect(got.judgment.runsOn).toBe("cards");
   });
 
   test("the stream sends the entries after a given seq, then follows; Last-Event-ID resumes the same way", async () => {

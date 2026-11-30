@@ -67,8 +67,30 @@ export interface Workstream {
   reviewDoc?: { adapter: string; target: string };
   quietHours?: { start: string; end: string; timezone: string };
   digests?: { cron: string; timezone: string }[];
+  /** How judgment runs (docs/SDD-coordinator-session.md §3, §4.6): in a
+   *  coordinator session, or as decision cards. Unset is cards. */
+  coordinator?: WorkstreamCoordinator;
   createdAt: string;
 }
+
+export const COORDINATOR_MODES = ["session", "cards"] as const;
+export type CoordinatorMode = (typeof COORDINATOR_MODES)[number];
+export interface WorkstreamCoordinator {
+  mode: CoordinatorMode;
+  /** The session's daily spend cap in USD (default 5, reset at UTC midnight). */
+  dailySpendUsd?: number;
+}
+/** The cap when the workstream sets none (§4.6). */
+export const DEFAULT_DAILY_SPEND_USD = 5;
+/** The highest cap a workstream may set. */
+export const MAX_DAILY_SPEND_USD = 1000;
+
+/** The workstream's coordinator mode: "cards" unless set to "session". */
+export const coordinatorModeOf = (ws: Pick<Workstream, "coordinator">): CoordinatorMode => (ws.coordinator?.mode === "session" ? "session" : "cards");
+
+/** The workstream's timezone, for its daily clock (the session's 04:00
+ *  fresh start): its quiet hours', else its first digest's, else UTC. */
+export const workstreamTimezone = (ws: Pick<Workstream, "quietHours" | "digests">): string => ws.quietHours?.timezone ?? ws.digests?.[0]?.timezone ?? "UTC";
 
 export type WorkstreamInput = Omit<Workstream, "id" | "createdAt">;
 
@@ -136,7 +158,7 @@ export function workstreamPolicyChanges(before: WorkstreamProject[], after: Work
 export function workstreamCheck(v: unknown, projectExists: (id: string) => boolean, partial = false): { ok: true; input: Partial<WorkstreamInput> } | { ok: false; error: string } {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return { ok: false, error: "body must be a workstream object" };
   const w = v as Record<string, unknown>;
-  const fields = ["name", "ticket", "spec", "projects", "channel", "chat", "reviewDoc", "quietHours", "digests"];
+  const fields = ["name", "ticket", "spec", "projects", "channel", "chat", "reviewDoc", "quietHours", "digests", "coordinator"];
   const extra = Object.keys(w).find((k) => !fields.includes(k));
   if (extra) return { ok: false, error: `unknown workstream field "${extra}"; expected ${fields.join(", ")}` };
   const out: Partial<WorkstreamInput> = {};
@@ -196,6 +218,14 @@ export function workstreamCheck(v: unknown, projectExists: (id: string) => boole
       digests.push({ cron: (d.cron as string).trim(), timezone: d.timezone as string });
     }
     out.digests = digests;
+  }
+  if (w.coordinator !== undefined) {
+    const c = w.coordinator as Record<string, unknown> | null;
+    const shape = `coordinator must be { mode: "session" or "cards", dailySpendUsd?: a number above 0, at most ${MAX_DAILY_SPEND_USD} }`;
+    if (!c || typeof c !== "object" || Array.isArray(c) || Object.keys(c).some((k) => k !== "mode" && k !== "dailySpendUsd")) return { ok: false, error: shape };
+    if (typeof c.mode !== "string" || !(COORDINATOR_MODES as readonly string[]).includes(c.mode)) return { ok: false, error: shape };
+    if (c.dailySpendUsd !== undefined && (typeof c.dailySpendUsd !== "number" || !Number.isFinite(c.dailySpendUsd) || c.dailySpendUsd <= 0 || c.dailySpendUsd > MAX_DAILY_SPEND_USD)) return { ok: false, error: shape };
+    out.coordinator = { mode: c.mode as CoordinatorMode, ...(c.dailySpendUsd !== undefined ? { dailySpendUsd: c.dailySpendUsd as number } : {}) };
   }
   return { ok: true, input: out };
 }
@@ -259,6 +289,8 @@ export class WorkstreamStore {
       if (clash) return { ok: false, status: 409, error: clash };
     }
     const next: Workstream = { ...ws, ...patch };
+    // {coordinator: {mode}} keeps a cap already set.
+    if (patch.coordinator && patch.coordinator.dailySpendUsd === undefined && ws.coordinator?.dailySpendUsd !== undefined) next.coordinator = { ...patch.coordinator, dailySpendUsd: ws.coordinator.dailySpendUsd };
     this.db.run("UPDATE workstreams SET body = ? WHERE id = ?", [JSON.stringify(bodyOf(next)), id]);
     return { ok: true, workstream: next };
   }

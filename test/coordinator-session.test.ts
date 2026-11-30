@@ -9,7 +9,7 @@ import { DecisionStore, type Decision } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
 import { HarnessPool } from "../src/core/harness-pool.ts";
 import type { Project, TaskCard } from "../src/core/types.ts";
-import { buildBriefing, claudeTrustsFolder, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, SCRIPTED_SESSION_HOME, scriptedSessionDeps, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
+import { buildBriefing, claudeTrustsFolder, contextWindowFor, SIGN_IN_REQUIRED, signInOn, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, SCRIPTED_SESSION_HOME, scriptedSessionDeps, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
 
 // docs/SDD-coordinator-session.md §4.1, §6, card 1: the session host,
 // driven by the multi-turn stand-in claude. No model is called.
@@ -35,7 +35,7 @@ interface LogEntry {
   line?: string;
 }
 
-function setup(opts: { script?: unknown; deps?: Partial<CoordinatorSessionDeps> } = {}) {
+function setup(opts: { script?: unknown; deps?: Partial<CoordinatorSessionDeps>; cap?: number; timezone?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "wissel-coord-session-"));
   const logPath = join(dir, "claude.log");
   const scriptPath = join(dir, "script.json");
@@ -50,6 +50,8 @@ function setup(opts: { script?: unknown; deps?: Partial<CoordinatorSessionDeps> 
     name: "Checkout flow",
     ticket: "CHK-1",
     projects: [{ projectId: "p1", role: "decide", decideAlone: ["plan-batch"], mustAsk: ["pr.merge-forward"], never: ["host.restart-when-idle"] }],
+    coordinator: { mode: "session", ...(opts.cap !== undefined ? { dailySpendUsd: opts.cap } : {}) },
+    ...(opts.timezone ? { quietHours: { start: "22:00", end: "07:00", timezone: opts.timezone } } : {}),
   });
   if (!created.ok) throw new Error(created.error);
   const ws = created.workstream;
@@ -66,6 +68,8 @@ function setup(opts: { script?: unknown; deps?: Partial<CoordinatorSessionDeps> 
     extraEnv: { FAKE_CLAUDE_LOG: logPath, FAKE_CLAUDE_SCRIPT: scriptPath },
     isTrusted: async () => true,
     instructions: async () => "STANDING INSTRUCTIONS",
+    signIn: () => true,
+    tickMs: 0,
     log: () => {},
     ...opts.deps,
   });
@@ -347,6 +351,141 @@ describe("workspace trust", () => {
   });
 });
 
+describe("mode, fallback and limits (card 6)", () => {
+  test("a workstream set to cards (or with no mode) runs on cards: start refuses with why, and nothing spawns", async () => {
+    const t = setup();
+    t.workstreams.update(t.ws.id, { coordinator: { mode: "cards" } });
+    expect(await t.host.start(t.ws.id)).toMatchObject({ ok: false, error: expect.stringContaining("set to decision cards") });
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    expect(t.host.judgment(t.ws.id)).toEqual({ runsOn: "cards", reason: "the workstream is set to decision cards" });
+    const bare = t.workstreams.create({ name: "No mode", projects: [] });
+    if (!bare.ok) throw new Error(bare.error);
+    expect(t.host.judgment(bare.workstream.id)).toMatchObject({ runsOn: "cards", reason: "the workstream is set to decision cards" });
+    expect(t.spawns()).toHaveLength(0);
+  });
+
+  test("sign-in: start refuses unless WISSEL_AUTH=tokens, says why, and spawns nothing", async () => {
+    const t = setup({ deps: { signIn: () => false } });
+    expect(await t.host.start(t.ws.id)).toEqual({ ok: false, error: SIGN_IN_REQUIRED });
+    expect(SIGN_IN_REQUIRED).toContain("WISSEL_AUTH=tokens");
+    expect(t.host.row(t.ws.id)).toMatchObject({ state: "stopped", lastError: SIGN_IN_REQUIRED });
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    expect(t.spawns()).toHaveLength(0);
+    // The default reads WISSEL_AUTH.
+    expect(signInOn({ WISSEL_AUTH: "tokens" })).toBe(true);
+    expect(signInOn({ WISSEL_AUTH: " tokens " })).toBe(true);
+    expect(signInOn({})).toBe(false);
+    expect(signInOn({ WISSEL_AUTH: "owner" })).toBe(false);
+    const byEnv = setup({ deps: { signIn: undefined } });
+    const before = process.env.WISSEL_AUTH;
+    delete process.env.WISSEL_AUTH;
+    try {
+      expect(await byEnv.host.start(byEnv.ws.id)).toEqual({ ok: false, error: SIGN_IN_REQUIRED });
+    } finally {
+      if (before !== undefined) process.env.WISSEL_AUTH = before;
+    }
+  });
+
+  test("fallback: a failed session, a stopped one, or no free claude-cli harness sends the workstream to cards", async () => {
+    const t = setup();
+    t.store.update(t.ws.id, { state: "idle", sessionId: "s1" });
+    expect(t.host.judgment(t.ws.id)).toEqual({ runsOn: "session" });
+    t.store.update(t.ws.id, { state: "failed", lastError: "claude exited 3" });
+    expect(t.host.judgment(t.ws.id)).toMatchObject({ runsOn: "cards", reason: expect.stringContaining("the session is failed (claude exited 3)") });
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    t.store.update(t.ws.id, { state: "stopped", lastError: undefined });
+    expect(t.host.judgment(t.ws.id)).toMatchObject({ runsOn: "cards", reason: expect.stringContaining("the session is stopped") });
+
+    const none = setup({ deps: { harnesses: HarnessPool.from([{ id: "h1", tool: "claude-cli", label: "Off", enabled: false }]) } });
+    none.store.update(none.ws.id, { state: "idle", sessionId: "s1" });
+    expect(none.host.judgment(none.ws.id)).toEqual({ runsOn: "cards", reason: "no claude-cli harness is free" });
+    expect(none.host.inUse(none.ws.id)).toBe(false);
+  });
+
+  test("the spend cap: reached, the session stops for the day, cards take over with an owner task; it's back after UTC midnight", async () => {
+    let now = new Date("2026-11-30T10:00:00.000Z");
+    const t = setup({ cap: 0.025, deps: { clock: () => now } });
+    await t.host.send(t.ws.id, "one");
+    await waitFor(() => t.results.length === 2, 5000, "briefing and one");
+    expect(t.host.row(t.ws.id)).toMatchObject({ state: "live", spendDay: "2026-11-30" });
+    expect(t.host.row(t.ws.id).spendTodayUsd).toBeCloseTo(0.02, 6);
+    await t.host.send(t.ws.id, "two");
+    await waitFor(() => t.host.row(t.ws.id).state === "stopped" && !t.host.isRunning(t.ws.id), 5000, "stopped for the day");
+
+    const row = t.host.row(t.ws.id);
+    expect(row).toMatchObject({ capDay: "2026-11-30", lastError: expect.stringContaining("stopped for the day") });
+    expect(t.host.inUse(t.ws.id)).toBe(false);
+    expect(t.host.judgment(t.ws.id)).toMatchObject({ runsOn: "cards", reason: expect.stringContaining("spend cap") });
+    const tasks = t.ownerTasks.list("open").filter((x) => x.title === "The coordinator session for Checkout flow reached its daily spend cap");
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]!.why).toContain("decision cards have taken over");
+    expect(await t.host.send(t.ws.id, "three")).toMatchObject({ ok: false, error: expect.stringContaining("spend cap") });
+    expect(await t.host.start(t.ws.id)).toMatchObject({ ok: false, error: expect.stringContaining("reached the cap") });
+    expect(t.spawns()).toHaveLength(1);
+
+    // UTC midnight: the spend resets and the session is back, idle, to
+    // resume on its next input.
+    now = new Date("2026-12-01T00:00:30.000Z");
+    expect(t.host.row(t.ws.id)).toMatchObject({ state: "idle", spendTodayUsd: 0, spendDay: "2026-12-01" });
+    expect(t.host.row(t.ws.id).capDay).toBeUndefined();
+    expect(t.host.inUse(t.ws.id)).toBe(true);
+  });
+
+  test("the context threshold: past 70% of the window, the session starts fresh with a new briefing and no --resume", async () => {
+    const t = setup({ script: { spawns: [{ turns: [{}, { inputTokens: 150_000 }] }, {}] } });
+    await t.host.start(t.ws.id);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    const first = t.host.row(t.ws.id).sessionId!;
+    await t.host.send(t.ws.id, "big");
+    await waitFor(() => t.spawns().length === 2 && t.results.length === 3, 5000, "the fresh start's briefing");
+    expect(t.spawns()[1]!.argv).not.toContain("--resume");
+    const turns = t.userTurns();
+    expect(turns).toHaveLength(3);
+    expect(turns[1]).toBe("big");
+    expect(turns[2]!.startsWith("STANDING INSTRUCTIONS")).toBe(true);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    expect(t.host.row(t.ws.id).sessionId).not.toBe(first);
+    expect(t.host.row(t.ws.id).contextTokens).toBe(1000);
+    // The window: 200k, or 1M for a [1m] model.
+    expect(contextWindowFor(undefined)).toBe(200_000);
+    expect(contextWindowFor("claude-opus-5-5")).toBe(200_000);
+    expect(contextWindowFor("claude-opus-5-5[1m]")).toBe(1_000_000);
+  });
+
+  test("daily at 04:00 in the workstream's timezone: a running session starts fresh; an idle one only forgets its session id", async () => {
+    let now = new Date("2026-11-30T01:00:00.000Z"); // 02:00 in Madrid
+    const t = setup({ timezone: "Europe/Madrid", deps: { clock: () => now } });
+    await t.host.start(t.ws.id);
+    await waitFor(() => t.host.row(t.ws.id).state === "live");
+    expect(t.host.row(t.ws.id).briefedAt).toBe("2026-11-30T01:00:00.000Z");
+    now = new Date("2026-11-30T02:59:00.000Z"); // 03:59 in Madrid
+    await t.host.tick();
+    expect(t.spawns()).toHaveLength(1);
+
+    now = new Date("2026-11-30T03:00:30.000Z"); // 04:00 in Madrid
+    await t.host.tick();
+    await waitFor(() => t.spawns().length === 2 && t.results.length === 2, 5000, "the fresh briefing");
+    expect(t.spawns()[1]!.argv).not.toContain("--resume");
+    expect(t.userTurns()[1]!.startsWith("STANDING INSTRUCTIONS")).toBe(true);
+    expect(t.host.row(t.ws.id).briefedAt).toBe("2026-11-30T03:00:30.000Z");
+    await t.host.tick();
+    expect(t.spawns()).toHaveLength(2);
+
+    // Idle, not running: the next 04:00 drops its session id and runs
+    // nothing; its next input starts fresh, briefed.
+    await t.host.stop(t.ws.id);
+    t.store.update(t.ws.id, { state: "idle" });
+    now = new Date("2026-12-01T03:05:00.000Z");
+    await t.host.tick();
+    expect(t.host.row(t.ws.id).sessionId).toBeUndefined();
+    expect(t.spawns()).toHaveLength(2);
+    await t.host.send(t.ws.id, "morning");
+    await waitFor(() => t.results.length === 4, 5000, "the briefing and the morning turn");
+    expect(t.spawns()[2]!.argv).not.toContain("--resume");
+    expect(t.userTurns().slice(2)).toEqual([expect.stringContaining("STANDING INSTRUCTIONS"), "morning"]);
+  });
+});
+
 describe("coordinator_sessions table", () => {
   test("rows round-trip, and an older table is healed with the missing columns", () => {
     const db = new Database(":memory:");
@@ -372,7 +511,9 @@ describe("WISSEL_COORDINATOR_SESSION_SCRIPT (e2e only)", () => {
     expect(deps.homeDir).toBe(SCRIPTED_SESSION_HOME);
     expect(SCRIPTED_SESSION_HOME.startsWith(tmpdir())).toBe(true);
     expect(deps.extraEnv).toEqual({ FAKE_CLAUDE_SCRIPT: "/x/script.json" });
+    // The e2e board runs without sign-in, on loopback.
+    expect(deps.signIn!()).toBe(true);
     // Nothing else is overridden: the real spawn, trust check and command.
-    expect(Object.keys(deps).sort()).toEqual(["extraEnv", "harnesses", "homeDir"]);
+    expect(Object.keys(deps).sort()).toEqual(["extraEnv", "harnesses", "homeDir", "signIn"]);
   });
 });

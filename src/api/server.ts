@@ -53,7 +53,7 @@ import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimit
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
-import { CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
+import { CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, TICK_MS as COORDINATOR_TICK_MS, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
 import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
@@ -801,14 +801,28 @@ export function createApp(
   const gateLog = board instanceof SqliteBoard ? new GateLog(board.db) : undefined;
   const decisions = board instanceof SqliteBoard ? new DecisionStore(board.db) : undefined;
   // The coordinator session host (docs/SDD-coordinator-session.md §4.1,
-  // §4.3, §4.4). A session runs once started (POST .../session/start);
-  // until then, or while it's stopped or failed, the workstream stays on
-  // decision cards. Its transcript is kept in coordinator_transcript.
+  // §4.3, §4.4, §4.6). A session runs for a workstream whose
+  // coordinator.mode is `session`, once started (POST .../session/start)
+  // with sign-in on; decision cards run whenever it can't (judgment()).
+  // Its transcript is kept in coordinator_transcript.
   const coordinatorTranscript = board instanceof SqliteBoard ? new CoordinatorTranscript(board.db) : undefined;
   const coordinatorSession: SessionInbox | undefined =
     opts.coordinatorSession ??
     (board instanceof SqliteBoard && workstreams && ownerTasks && decisions
-      ? new CoordinatorSessionHost({ store: new CoordinatorSessionStore(board.db), workstreams, projects: () => projects.list(), board: board as Board, ownerTasks, decisions, harnesses, transcript: coordinatorTranscript, ...opts.coordinatorSessionDeps })
+      ? new CoordinatorSessionHost({
+          store: new CoordinatorSessionStore(board.db),
+          workstreams,
+          projects: () => projects.list(),
+          board: board as Board,
+          ownerTasks,
+          decisions,
+          harnesses,
+          transcript: coordinatorTranscript,
+          // Its clock (the UTC rollover, the 04:00 fresh start) is a
+          // background job like the others: off unless backgroundTimers.
+          tickMs: opts.backgroundTimers === true ? COORDINATOR_TICK_MS : 0,
+          ...opts.coordinatorSessionDeps,
+        })
       : undefined);
   // The controls and the transcript need the real host, not a stand-in inbox.
   const sessionHost = coordinatorSession instanceof CoordinatorSessionHost ? coordinatorSession : undefined;
@@ -1916,7 +1930,10 @@ export function createApp(
           if (!coordinatorSession) return notFound();
           const body = ((await req.json().catch(() => undefined)) ?? {}) as { text?: unknown };
           if (typeof body.text !== "string" || !body.text.trim() || body.text.length > 4000) return json({ error: "text must be 1 to 4000 characters" }, 400);
-          if (!coordinatorSession.inUse(ws.id)) return json({ error: "this workstream has no coordinator session in use; it runs on decision cards" }, 409);
+          if (!coordinatorSession.inUse(ws.id)) {
+            const j = sessionHost?.judgment(ws.id);
+            return json({ error: `this workstream runs on decision cards${j?.runsOn === "cards" ? `: ${j.reason}` : ""}` }, 409);
+          }
           const sent = await coordinatorSession.sendOwnerMessage(ws.id, body.text.trim());
           return sent.ok ? json({ sent: true }, 202) : json({ error: sent.error }, 409);
         }
@@ -1926,7 +1943,8 @@ export function createApp(
         // seq so a reload or a second device catches up and follows.
         if (seg.length === 3 && seg[2] === "session" && req.method === "GET") {
           if (!sessionHost) return notFound();
-          return json({ row: sessionHost.row(ws.id), entries: sessionTranscript?.last(ws.id, TRANSCRIPT_PAGE) ?? [] });
+          // `judgment`: which one runs now, and why cards when they do (§4.6).
+          return json({ row: sessionHost.row(ws.id), entries: sessionTranscript?.last(ws.id, TRANSCRIPT_PAGE) ?? [], judgment: sessionHost.judgment(ws.id) });
         }
         if (seg.length === 4 && seg[2] === "session" && seg[3] === "stream" && req.method === "GET") {
           if (!sessionHost || !sessionTranscript) return notFound();
@@ -1959,7 +1977,13 @@ export function createApp(
           const changes = check.input.projects ? workstreamPolicyChanges(ws.projects, check.input.projects) : [];
           if (changes.length && confirm !== true) return json({ confirmRequired: true, message: `This changes what Wissel may do: ${changes.join("; ")}. Send the same PATCH with "confirm": true to apply it.` }, 409);
           const r = workstreams.update(ws.id, check.input);
-          return r.ok ? json(r.workstream) : json({ error: r.error }, r.status);
+          if (!r.ok) return json({ error: r.error }, r.status);
+          // {coordinator: {mode}} (docs/SDD-coordinator-session.md §4.4,
+          // §5): policy.edit, a policy revision like every PATCH here. Back
+          // to cards stops a running session; to session starts nothing
+          // until the window's Restart (or the start route).
+          if (sessionHost && check.input.coordinator?.mode === "cards" && ws.coordinator?.mode === "session") await sessionHost.stop(ws.id);
+          return json(r.workstream);
         }
         if (seg.length === 2 && req.method === "DELETE") {
           const live = (await board.list()).filter((t) => t.workstreamId === ws.id && !t.archivedAt && t.status !== "done" && t.status !== "failed");
