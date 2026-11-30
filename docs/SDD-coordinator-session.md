@@ -81,7 +81,7 @@ interface TranscriptEntry {
   seq: number;               // per workstream, increasing
   workstreamId: string;
   at: string;
-  kind: "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system";
+  kind: "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result";
   text: string;              // what the window shows
   data?: unknown;            // tool name and input, gate verdict, event id
 }
