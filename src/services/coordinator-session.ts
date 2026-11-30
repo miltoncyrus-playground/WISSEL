@@ -17,7 +17,7 @@
 // come later.
 import type { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Harness, Project, TaskCard } from "../core/types.ts";
 import { harnessLimitOf } from "../core/harness-limit.ts";
@@ -358,7 +358,25 @@ export interface CoordinatorSessionDeps {
   log?: (line: string) => void;
 }
 
-export type HostEvent = { workstreamId: string; kind: "message"; message: unknown } | { workstreamId: string; kind: "state"; row: CoordinatorSessionRow };
+/** Where the e2e coordinator session keeps its workspaces and the
+ *  `.claude.json` that trusts them (scriptedSessionDeps). */
+export const SCRIPTED_SESSION_HOME = join(tmpdir(), "wissel-e2e-coordinator-session");
+
+/**
+ * e2e only (playwright.config.ts): WISSEL_COORDINATOR_SESSION_SCRIPT runs
+ * the coordinator session on a one-harness stand-in pool, its workspaces
+ * under SCRIPTED_SESSION_HOME (never the real ~/.wissel), with the script
+ * handed to the stand-in `claude` on the e2e PATH as FAKE_CLAUDE_SCRIPT.
+ * Unset in real use: undefined, and the host is as configured.
+ */
+export function scriptedSessionDeps(env: Record<string, string | undefined>): Partial<CoordinatorSessionDeps> | undefined {
+  const script = env.WISSEL_COORDINATOR_SESSION_SCRIPT;
+  if (!script) return undefined;
+  const harness: Harness = { id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true };
+  return { harnesses: { all: () => [harness] }, homeDir: SCRIPTED_SESSION_HOME, extraEnv: { FAKE_CLAUDE_SCRIPT: script } };
+}
+
+export type HostEvent ={ workstreamId: string; kind: "message"; message: unknown } | { workstreamId: string; kind: "state"; row: CoordinatorSessionRow };
 
 type ExitReason = "idle" | "stop" | "shutdown";
 

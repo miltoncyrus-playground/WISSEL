@@ -614,6 +614,7 @@ export const STARTUP_ONLY: readonly StartupOnlyDef[] = [
   { env: "WISSEL_SUPERVISOR", label: "Supervisor", kind: "fixed" },
   { env: "WISSEL_COMMIT", label: "Commit", kind: "fixed" },
   { env: "WISSEL_CONCIERGE_SCRIPT", label: "Concierge script (e2e)", kind: "fixed" },
+  { env: "WISSEL_COORDINATOR_SESSION_SCRIPT", label: "Coordinator session script (e2e)", kind: "fixed" },
   { env: "WISSEL_API_URL", label: "CLI API URL", kind: "fixed" },
   { env: "WISSEL_TOKEN", label: "CLI token", kind: "fixed", secret: true },
 ];

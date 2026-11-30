@@ -6,6 +6,13 @@
 # in the shape
 # src/executors/claude-cli.ts parses (`--output-format json` and
 # `stream-json` alike: one `type: "result"` line).
+#
+# A coordinator session (`--input-format stream-json`, stdin held open,
+# docs/SDD-coordinator-session.md §6) goes to the multi-turn stand-in,
+# test/fixtures/claude-stream/claude, which answers from FAKE_CLAUDE_SCRIPT.
+case " $* " in
+  *" --input-format stream-json "*) exec "$(cd "$(dirname "$0")" && pwd)/../../../test/fixtures/claude-stream/claude" "$@" ;;
+esac
 case " $* " in
   *" --version "*) echo "2.1.0 (Claude Code, e2e stand-in)"; exit 0 ;;
   *" auth status "*) echo '{"loggedIn":true,"authMethod":"claude.ai","email":"e2e@example.invalid"}'; exit 0 ;;
