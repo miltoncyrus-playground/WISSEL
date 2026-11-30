@@ -8,11 +8,12 @@
 // src/mcp/wissel-coordinator.ts): the host writes their --mcp-config
 // file, allows nothing else (--allowedTools mcp__wissel__*), and mints
 // the coordinator token into the process env when a process starts,
-// revoking it when the process stops. Routing events and owner messages
-// in (card 3), the transcript store (card 4), and the mode, spend cap,
-// sign-in rule and context refresh (card 6) come later. Until then
-// nothing in the server starts a session; the host is driven by its own
-// tests.
+// revoking it when the process stops. Card 3 routes inbox events
+// (batched over EVENT_BATCH_MS) and owner messages to a session in use.
+// The transcript store (card 4), and the mode, spend cap, sign-in rule
+// and context refresh (card 6) come later. Until then nothing in the
+// server starts a session (start is card 4); the host is driven by its
+// own tests.
 import type { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -51,6 +52,13 @@ export const IDLE_MS = 10 * 60 * 1000;
 export const CRASH_BACKOFF_MS = [1, 5, 15].map((m) => m * 60 * 1000);
 /** How long an exiting process gets after its stdin closes before SIGTERM. */
 export const STOP_GRACE_MS = 3000;
+/** Inbox events arriving within this long of the first go as one turn
+ *  (§4.3). */
+export const EVENT_BATCH_MS = 5000;
+/** How the host marks a turn the owner typed (§4.3). */
+export const OWNER_MESSAGE_HEADER = "Message from the owner, typed in the coordinator window:";
+/** How the host heads a turn of batched inbox events. */
+export const EVENTS_HEADER = "Inbox events, oldest first:";
 /** How many decisions the briefing lists. */
 export const BRIEFING_DECISIONS = 20;
 export const DEFAULT_INSTRUCTIONS_PATH = join(import.meta.dir, "..", "..", "agents", "coordinator-session.md");
@@ -337,6 +345,8 @@ export interface CoordinatorSessionDeps {
   instructions?: () => Promise<string>;
   spawn?: SessionSpawner;
   idleMs?: number;
+  /** Default EVENT_BATCH_MS. */
+  batchMs?: number;
   backoffMs?: number[];
   stopGraceMs?: number;
   clock?: () => Date;
@@ -370,6 +380,8 @@ export class CoordinatorSessionHost {
   private readonly queues = new Map<string, string[]>();
   private readonly crashes = new Map<string, number>();
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Inbox events waiting for their batch window to close. */
+  private readonly eventBatches = new Map<string, { texts: string[]; timer: ReturnType<typeof setTimeout> }>();
   private readonly starting = new Map<string, Promise<StartOutcome>>();
   private readonly listeners = new Set<(e: HostEvent) => void>();
   private readonly unregisterShutdown: () => void;
@@ -421,6 +433,67 @@ export class CoordinatorSessionHost {
     return this.start(workstreamId);
   }
 
+  /** Whether the workstream's session is in use: running, or a row that
+   *  is starting, live or idle (it resumes on its next input). Stopped,
+   *  failed or never started is not, and the workstream stays on decision
+   *  cards. `coordinator.mode` (card 6) joins this check later. */
+  inUse(workstreamId: string): boolean {
+    if (this.live.has(workstreamId) || this.starting.has(workstreamId)) return true;
+    const state = this.deps.store.get(workstreamId)?.state;
+    return state === "starting" || state === "live" || state === "idle";
+  }
+
+  /** One inbox event's text. Events arriving within the batch window
+   *  (EVENT_BATCH_MS from the first) go to the session as one turn. */
+  sendEvent(workstreamId: string, text: string): void {
+    const batch = this.eventBatches.get(workstreamId);
+    if (batch) {
+      batch.texts.push(text);
+      return;
+    }
+    this.eventBatches.set(workstreamId, { texts: [text], timer: setTimeout(() => void this.flushEvents(workstreamId), this.deps.batchMs ?? EVENT_BATCH_MS) });
+  }
+
+  /** Events still inside their batch window. */
+  pendingEvents(workstreamId: string): string[] {
+    return [...(this.eventBatches.get(workstreamId)?.texts ?? [])];
+  }
+
+  /** A message the owner typed: events already waiting go first, so the
+   *  session reads them in the order they came, then the message, marked
+   *  as the owner's. */
+  sendOwnerMessage(workstreamId: string, text: string): Promise<StartOutcome> {
+    return this.sendTurn(workstreamId, `${OWNER_MESSAGE_HEADER}\n${text}`);
+  }
+
+  /** A turn of its own, not batched: events already waiting go first,
+   *  then the text. The caller sees whether it was sent (triage-red falls
+   *  back to a decision card when it wasn't). */
+  async sendTurn(workstreamId: string, text: string): Promise<StartOutcome> {
+    const events = this.flushEvents(workstreamId);
+    const sent = await this.send(workstreamId, text);
+    await events;
+    return sent;
+  }
+
+  private flushEvents(workstreamId: string): Promise<void> {
+    const batch = this.eventBatches.get(workstreamId);
+    if (!batch) return Promise.resolve();
+    clearTimeout(batch.timer);
+    this.eventBatches.delete(workstreamId);
+    return this.send(workstreamId, [EVENTS_HEADER, ...batch.texts].join("\n")).then(
+      (r) => {
+        if (!r.ok) this.log(`coordinator session ${workstreamId}: ${batch.texts.length} event(s) not sent: ${r.error}`);
+      },
+      (e) => this.log(`coordinator session ${workstreamId}: events not sent: ${(e as Error).message}`),
+    );
+  }
+
+  private clearEventBatches(): void {
+    for (const b of this.eventBatches.values()) clearTimeout(b.timer);
+    this.eventBatches.clear();
+  }
+
   /** Starts the session unless it's running. Resumes the conversation
    *  when the row has a session id; otherwise starts fresh with a
    *  briefing. */
@@ -455,6 +528,10 @@ export class CoordinatorSessionHost {
   /** Server shutdown: clears every timer and stops every process. Each
    *  row goes idle, so the next start resumes it on its next input. */
   shutdown(): void {
+    // Events still batching are dropped: the inbox has already settled
+    // them, and nothing new starts now. They are context only; triage-red,
+    // which needs an answer, goes unbatched through sendTurn.
+    this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
     for (const [id, live] of this.live) void this.endProcess(id, live, "shutdown");
   }
@@ -462,6 +539,7 @@ export class CoordinatorSessionHost {
   /** Stops everything and unhooks from the server's shutdown. Tests. */
   async dispose(): Promise<void> {
     this.unregisterShutdown();
+    this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
     await Promise.all([...this.live].map(([id, live]) => this.endProcess(id, live, "shutdown")));
   }

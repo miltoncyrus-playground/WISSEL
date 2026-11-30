@@ -25,7 +25,7 @@ const SERVER_WRITES: [string, string][] = [
   ["POST", "/ask"], ["POST", "/ask/actions/a1/confirm"], ["POST", "/ask/actions/a1/cancel"], ["POST", "/ask/c1/audio"], ["POST", "/voice"], ["POST", "/route/preview"],
   ["POST", "/workstreams"], ["PATCH", "/workstreams/w1"], ["DELETE", "/workstreams/w1"], ["POST", "/workstreams/w1/projects/p1/role"], ["POST", "/workstreams/w1/duties/claims"],
   ...["import", "digest", "actions"].map((a): [string, string] => ["POST", `/workstreams/w1/${a}`]),
-  ["POST", "/workstreams/w1/owner-comments/read"], ["POST", "/workstreams/w1/channel/flush"], ["POST", "/workstreams/w1/decisions/start"],
+  ["POST", "/workstreams/w1/owner-comments/read"], ["POST", "/workstreams/w1/channel/flush"], ["POST", "/workstreams/w1/decisions/start"], ["POST", "/workstreams/w1/session/messages"],
   ["POST", "/decisions/d1/flip"], ["POST", "/inbox"], ["POST", "/lessons/k1/approve"], ["POST", "/lessons/k1/reject"],
   ["POST", "/admin/shadow"], ["POST", "/admin/restart-when-idle"], ["DELETE", "/admin/restart-when-idle"], ["POST", "/admin/pr-watch"],
   ["POST", "/settings/orchestrator"], ["DELETE", "/settings/orchestrator"],
@@ -159,6 +159,20 @@ describe("the check in front of every route", () => {
     // The refusal is recorded, as denied, with its reason.
     const recs = log.list({ principalId: dana });
     expect(recs.some((r) => r.action.kind === "POST /tasks/:id/merge" && r.outcome === "denied" && r.reason?.includes("card.merge"))).toBe(true);
+  });
+
+  test("typing to the coordinator session needs policy.edit on its workstream", async () => {
+    const { call, tokenFor, person, grants } = app();
+    const dana = person("dana");
+    const t = tokenFor(dana);
+    const path = "/workstreams/w1/session/messages";
+    expect(requirementFor("POST", path)).toMatchObject({ needs: ["policy.edit"], place: "workstream" });
+    grants.grant(OWNER_PRINCIPAL_ID, dana, { kind: "instance" }, ["board.read", "card.create", "card.run"]);
+    expect((await call(t, "POST", path, { text: "hi" })).status).toBe(403);
+    grants.grant(OWNER_PRINCIPAL_ID, dana, { kind: "workstream", id: "w2" }, ["policy.edit"]);
+    expect((await call(t, "POST", path, { text: "hi" })).status).toBe(403);
+    grants.grant(OWNER_PRINCIPAL_ID, dana, { kind: "workstream", id: "w1" }, ["policy.edit"]);
+    expect((await call(t, "POST", path, { text: "hi" })).status).toBe(200);
   });
 
   test("the owner passes everything; the app sees the request as permitted", async () => {

@@ -332,6 +332,7 @@ export const WRITE_ROUTES: RouteRule[] = [
   r("POST", "/workstreams/*/channel/flush", ["channel.post"], "workstream"),
   r("POST", "/workstreams/*/decisions/start", ["policy.edit"], "workstream"),
   r("POST", "/workstreams/*/actions", ["policy.edit", "host.admin"], "workstream"),
+  r("POST", "/workstreams/*/session/messages", ["policy.edit"], "workstream"),
   r("POST", "/decisions/*/flip", ["policy.edit"]),
   r("POST", "/inbox", ["card.create"]),
   r("POST", "/lessons/*/approve", ["policy.edit"]),

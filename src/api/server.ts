@@ -51,7 +51,8 @@ import { ACTION_KINDS, workstreamCheck, WorkstreamStore, type Workstream, type W
 import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimits } from "../services/policy-gate.ts";
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
-import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, type InboxHandler } from "../services/inbox.ts";
+import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
+import { CoordinatorSessionHost, CoordinatorSessionStore } from "../services/coordinator-session.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
  *  cards (card 16) take them, most kinds are recorded only. A dirty PR is
@@ -225,6 +226,10 @@ export interface CreateAppOptions {
   /** The owner review doc's comment reader (tests); else the claude-docs
    *  read-only scribe. */
   commentReader?: CommentReader;
+  /** The coordinator session host (docs/SDD-coordinator-session.md
+   *  §4.3), as the inbox and the messages route see it. Unset: one is
+   *  made on a SQLite board. Tests pass their own. */
+  coordinatorSession?: SessionInbox;
   /** A card run's own credentials (identity card 8), for the orchestrator. */
   cardCredentials?: (task: TaskCard) => { env: Record<string, string>; revoke: () => void } | undefined;
   /** The host guard (docs/SDD-coordinator.md §4.12). Unset: one is made
@@ -788,8 +793,18 @@ export function createApp(
   // The policy gate's append-only log (§4.2); the executor (card 15)
   // writes to it through GateLog.decide.
   const gateLog = board instanceof SqliteBoard ? new GateLog(board.db) : undefined;
+  const decisions = board instanceof SqliteBoard ? new DecisionStore(board.db) : undefined;
+  // The coordinator session host (docs/SDD-coordinator-session.md §4.1,
+  // §4.3). Nothing starts a session yet (card 4), so until one is
+  // configured or live every workstream stays on decision cards.
+  const coordinatorSession: SessionInbox | undefined =
+    opts.coordinatorSession ??
+    (board instanceof SqliteBoard && workstreams && ownerTasks && decisions
+      ? new CoordinatorSessionHost({ store: new CoordinatorSessionStore(board.db), workstreams, projects: () => projects.list(), board: board as Board, ownerTasks, decisions, harnesses })
+      : undefined);
   // Red checks on a workstream card's PR start a triage-red decision card
-  // (docs/SDD-coordinator.md §4.4), once per head (the event id).
+  // (docs/SDD-coordinator.md §4.4), once per head (the event id), or,
+  // while the workstream's session is in use, a turn for the session.
   const dispatcher = inbox
     ? new InboxDispatcher(
         inbox,
@@ -819,13 +834,23 @@ export function createApp(
             const card = p.taskId ? await board.get(p.taskId) : undefined;
             const ws = card?.workstreamId ? workstreams?.get(card.workstreamId) : undefined;
             if (!card || !ws) return;
+            // A turn of its own, not batched, so a failed send (the
+            // session went failed) falls back to the decision card (§4.6).
+            if (coordinatorSession?.inUse(ws.id)) {
+              const sent = await coordinatorSession.sendTurn(ws.id, triageRedTurn({ cardId: card.id, title: card.title, body: card.body, ...(card.key ? { key: card.key } : {}), ...(p.number !== undefined ? { prNumber: p.number } : {}), ...(p.headSha ? { headSha: p.headSha } : {}) }));
+              if (sent.ok) return;
+              console.log(`inbox: triage-red for ${card.id} not sent to the coordinator session (${sent.error}); starting a decision card`);
+            }
             const project = (await projects.list()).find((x) => x.path === card.repo);
             await startDecisionCard("triage-red", ws.id, project?.id, `The checks on PR #${p.number} (head ${p.headSha}) of "${card.title}" are failing after their retry. The card's brief:\n${card.body.slice(0, 3000)}`, card.id);
           },
         }),
+        console.log,
+        // Every event of a workstream whose session is in use also goes
+        // to the session (§4.3); the handlers above still run.
+        coordinatorSession ? [sessionStage(coordinatorSession)] : [],
       )
     : undefined;
-  const decisions = board instanceof SqliteBoard ? new DecisionStore(board.db) : undefined;
   // The decisions channel (§4.9): Wissel's outbox, copied out by the
   // workstream's adapter, batched per interval.
   const channelOutbox = board instanceof SqliteBoard ? new ChannelOutbox(board.db) : undefined;
@@ -1863,6 +1888,19 @@ export function createApp(
           if (a.projectId !== undefined && !ws.projects.some((p) => p.projectId === a.projectId)) return json({ error: "action.projectId is not in this workstream" }, 400);
           const result = await executor.execute({ ...(a as unknown as ExecutorAction), workstreamId: ws.id });
           return json(result, result.status === "done" || result.status === "recorded" ? 200 : result.status === "queued" || result.status === "asked" ? 202 : result.status === "denied" ? 403 : 409);
+        }
+        // The owner types to the coordinator session (§4.3 of
+        // docs/SDD-coordinator-session.md): policy.edit on the workstream
+        // (WRITE_ROUTES), sent as a turn marked as the owner's. A
+        // workstream with no session in use is on decision cards, and
+        // this doesn't start one.
+        if (seg.length === 4 && seg[2] === "session" && seg[3] === "messages" && req.method === "POST") {
+          if (!coordinatorSession) return notFound();
+          const body = ((await req.json().catch(() => undefined)) ?? {}) as { text?: unknown };
+          if (typeof body.text !== "string" || !body.text.trim() || body.text.length > 4000) return json({ error: "text must be 1 to 4000 characters" }, 400);
+          if (!coordinatorSession.inUse(ws.id)) return json({ error: "this workstream has no coordinator session in use; it runs on decision cards" }, 409);
+          const sent = await coordinatorSession.sendOwnerMessage(ws.id, body.text.trim());
+          return sent.ok ? json({ sent: true }, 202) : json({ error: sent.error }, 409);
         }
         if (seg.length === 3 && seg[2] === "inbox" && req.method === "GET") {
           return json(inbox?.list({ workstreamId: ws.id, unhandled: url.searchParams.get("unhandled") === "1", limit: Number(url.searchParams.get("limit") ?? 200) }) ?? []);
