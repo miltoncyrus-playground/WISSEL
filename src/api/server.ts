@@ -52,7 +52,7 @@ import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimit
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
-import { CoordinatorSessionHost, CoordinatorSessionStore, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
+import { CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
 import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
@@ -3616,6 +3616,10 @@ if (import.meta.main) {
         conciergeHomeDir: join(tmpdir(), "wissel-concierge-script"),
       }
     : {};
+  // e2e only (playwright.config.ts): the coordinator session runs the
+  // stand-in `claude` on the PATH from a script, in a temp workspace
+  // (docs/SDD-coordinator-session.md §6). Unset in real use.
+  const scriptedSession = scriptedSessionDeps(process.env);
 
   Bun.serve({
     port,
@@ -3650,6 +3654,7 @@ if (import.meta.main) {
       audioDir,
       schedulesEnabled: true,
       ...scripted,
+      ...(scriptedSession ? { coordinatorSessionDeps: scriptedSession } : {}),
     }), identity, grants, async (principalId, handle) => {
       // Leavers stop and ask (src/services/leavers.ts).
       const out = await stopCardsOf(board, principalId, new Date());

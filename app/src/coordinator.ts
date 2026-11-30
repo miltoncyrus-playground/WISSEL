@@ -23,6 +23,8 @@ export interface Workstream {
   chat?: { adapter: string; channel: string };
   quietHours?: { start: string; end: string; timezone: string };
   digests?: { cron: string; timezone: string }[];
+  /** docs/SDD-coordinator-session.md §3: set by card 6. */
+  coordinator?: { mode: "session" | "cards"; dailySpendUsd?: number };
 }
 
 export interface Decision {
@@ -137,6 +139,210 @@ export async function post(path: string, body?: unknown): Promise<WriteResult> {
   if (res.status === 409 && data.confirmRequired) return { kind: "confirm", message: String(data.message ?? "Confirm this change") };
   if (!res.ok) return { kind: "error", message: String(data.error ?? `HTTP ${res.status}`) };
   return { kind: "done", body: data };
+}
+
+// ---------------------------------------------------------------------------
+// The coordinator session (docs/SDD-coordinator-session.md §3, §4.4, §4.5).
+
+export type SessionState = "stopped" | "starting" | "live" | "idle" | "failed";
+
+export interface SessionRow {
+  workstreamId: string;
+  sessionId?: string;
+  state: SessionState;
+  remoteSessionUrl?: string;
+  startedAt?: string;
+  lastTurnAt?: string;
+  spendTodayUsd: number;
+  contextTokens?: number;
+  lastError?: string;
+}
+
+export type TranscriptKind = "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result";
+
+export interface TranscriptEntry {
+  seq: number;
+  workstreamId: string;
+  at: string;
+  kind: TranscriptKind;
+  text: string;
+  data?: unknown;
+}
+
+export interface SessionData {
+  row: SessionRow;
+  entries: TranscriptEntry[];
+}
+
+/** The daily cap when the workstream sets none (§4.6). */
+export const DEFAULT_DAILY_SPEND_USD = 5;
+/** The model's context window the header measures context use against. */
+export const CONTEXT_WINDOW_TOKENS = 200_000;
+
+/** The row and the last 200 entries, or undefined on a board with no
+ *  session host (the route is 404 there). */
+export async function fetchSession(id: string): Promise<SessionData | undefined> {
+  const res = await fetch(`/workstreams/${encodeURIComponent(id)}/session`, { headers: { accept: "application/json" } });
+  if (res.status === 404) return undefined;
+  if (!res.ok) throw new Error(`session: HTTP ${res.status}`);
+  return (await res.json()) as SessionData;
+}
+
+/** POST .../session/start, /stop or /restart: the row as it is after. */
+export const sessionControl = (id: string, what: "start" | "stop" | "restart") => post(`/workstreams/${encodeURIComponent(id)}/session/${what}`);
+
+/** POST .../session/messages: a turn marked as the owner's. */
+export const sendSessionMessage = (id: string, text: string) => post(`/workstreams/${encodeURIComponent(id)}/session/messages`, { text });
+
+/** The SSE URL that follows the transcript from after `seq`. */
+export const sessionStreamUrl = (id: string, after: number) => `/workstreams/${encodeURIComponent(id)}/session/stream?after=${after}`;
+
+/** The newest seq in a list of entries, 0 for none. */
+export const lastSeq = (entries: TranscriptEntry[]) => entries.reduce((m, e) => Math.max(m, e.seq), 0);
+
+/** Adds new entries in seq order, dropping any already held. */
+export function mergeEntries(have: TranscriptEntry[], more: TranscriptEntry[]): TranscriptEntry[] {
+  const seen = new Set(have.map((e) => e.seq));
+  const add = more.filter((e) => !seen.has(e.seq) && (seen.add(e.seq), true));
+  if (add.length === 0) return have;
+  return [...have, ...add].sort((a, b) => a.seq - b.seq);
+}
+
+/** The EventSource the follower opens; tests pass their own. */
+export type EventSourceLike = { onmessage: ((ev: { data: string }) => void) | null; onerror: ((ev: unknown) => void) | null; addEventListener(type: string, fn: (ev: { data: string }) => void): void; close(): void };
+
+/**
+ * Follows a session's transcript from after `seq`: each new entry, and
+ * each state change of the row. If the stream drops, it reopens from the
+ * last seq it saw, so nothing is missed or shown twice. Returns a stop.
+ */
+export function followSession(
+  id: string,
+  after: number,
+  on: { entry: (e: TranscriptEntry) => void; state: (row: SessionRow) => void },
+  open: (url: string) => EventSourceLike = (url) => new EventSource(url) as unknown as EventSourceLike,
+  retryMs = 2000,
+): () => void {
+  let last = after;
+  let stopped = false;
+  let source: EventSourceLike | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const connect = () => {
+    if (stopped) return;
+    const s = open(sessionStreamUrl(id, last));
+    source = s;
+    s.onmessage = (ev) => {
+      let e: TranscriptEntry;
+      try {
+        e = JSON.parse(ev.data) as TranscriptEntry;
+      } catch {
+        return;
+      }
+      if (typeof e.seq !== "number" || e.seq <= last) return;
+      last = e.seq;
+      on.entry(e);
+    };
+    s.addEventListener("state", (ev) => {
+      try {
+        on.state(JSON.parse(ev.data) as SessionRow);
+      } catch {
+        // a garbled state line is skipped
+      }
+    });
+    s.onerror = () => {
+      s.close();
+      if (source !== s || stopped) return;
+      timer = setTimeout(connect, retryMs);
+    };
+  };
+  connect();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    source?.close();
+  };
+}
+
+/** Whether the Conversation tab is the session's chat: a session that is
+ *  or was running here (state other than stopped, or a transcript).
+ *  `coordinator.mode` (card 6) joins this later. */
+export function usesSession(ws: Workstream, session: SessionData | undefined): boolean {
+  if (!session) return false;
+  if (ws.coordinator?.mode === "session") return true;
+  return session.row.state !== "stopped" || session.entries.length > 0;
+}
+
+/** A gate verdict as the chip shows it (§4.5). */
+export type GateChip = "allowed" | "asked" | "queued" | "denied";
+const CHIPS = new Set<string>(["allowed", "asked", "queued", "denied"]);
+
+/** One row of the chat. Tool calls fold their result and gate verdict in;
+ *  results and gate entries don't stand alone unless their call is gone. */
+export type ChatItem =
+  | { kind: "assistant"; seq: number; at: string; text: string }
+  | { kind: "owner"; seq: number; at: string; text: string }
+  | { kind: "event"; seq: number; at: string; text: string }
+  | { kind: "system"; seq: number; at: string; text: string }
+  | { kind: "tool"; seq: number; at: string; name: string; text: string; input?: unknown; result?: string; isError?: boolean; verdict?: GateChip; rule?: string };
+
+const dataOf = (e: TranscriptEntry) => (e.data && typeof e.data === "object" ? (e.data as Record<string, unknown>) : {});
+
+/** A tool's short name: `mcp__wissel__note` is `note`. */
+export const toolName = (name: string) => (name.startsWith("mcp__wissel__") ? name.slice("mcp__wissel__".length) : name);
+
+export function chatItems(entries: TranscriptEntry[]): ChatItem[] {
+  const out: ChatItem[] = [];
+  const tools = new Map<string, Extract<ChatItem, { kind: "tool" }>>();
+  for (const e of entries) {
+    const d = dataOf(e);
+    const toolUseId = typeof d.toolUseId === "string" && d.toolUseId ? d.toolUseId : undefined;
+    switch (e.kind) {
+      case "assistant":
+      case "owner":
+      case "event":
+        out.push({ kind: e.kind, seq: e.seq, at: e.at, text: e.text });
+        break;
+      case "system":
+        out.push({ kind: "system", seq: e.seq, at: e.at, text: e.text });
+        break;
+      case "tool-call": {
+        const name = toolName(typeof d.name === "string" ? d.name : e.text);
+        const item: Extract<ChatItem, { kind: "tool" }> = { kind: "tool", seq: e.seq, at: e.at, name, text: e.text, ...(d.input !== undefined ? { input: d.input } : {}) };
+        if (toolUseId) tools.set(toolUseId, item);
+        out.push(item);
+        break;
+      }
+      case "tool-result": {
+        const call = toolUseId ? tools.get(toolUseId) : undefined;
+        if (call) {
+          call.result = e.text;
+          if (d.isError === true) call.isError = true;
+        }
+        break;
+      }
+      case "gate": {
+        const call = toolUseId ? tools.get(toolUseId) : undefined;
+        if (call && CHIPS.has(e.text)) {
+          call.verdict = e.text as GateChip;
+          if (typeof d.rule === "string") call.rule = d.rule;
+        }
+        break;
+      }
+      case "result":
+        // A turn's end feeds the header's spend; only a failed turn shows.
+        if (d.isError === true) out.push({ kind: "system", seq: e.seq, at: e.at, text: e.text });
+        break;
+    }
+  }
+  return out;
+}
+
+/** The header's spend and context line. */
+export function sessionUsage(row: SessionRow, capUsd: number): string {
+  const spend = `$${row.spendTodayUsd.toFixed(2)} of $${capUsd.toFixed(2)} today`;
+  if (row.contextTokens === undefined) return spend;
+  const pct = Math.round((row.contextTokens / CONTEXT_WINDOW_TOKENS) * 100);
+  return `${spend} · context ${Math.round(row.contextTokens / 1000)}k of ${CONTEXT_WINDOW_TOKENS / 1000}k (${pct}%)`;
 }
 
 /** A line for one inbox event, in plain words. */

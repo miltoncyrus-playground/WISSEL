@@ -202,6 +202,11 @@ export default defineConfig({
       // this checked-in script instead of `claude -p`: no model call, no
       // spend, the same answer every run. Read once at boot.
       WISSEL_CONCIERGE_SCRIPT: "e2e/fixtures/concierge-script.json",
+      // The coordinator session (docs/SDD-coordinator-session.md §6) runs
+      // the stand-in `claude` above, which hands stream-json sessions to
+      // test/fixtures/claude-stream/claude with this script: no model
+      // call. Absolute, since the session runs in its own workspace.
+      WISSEL_COORDINATOR_SESSION_SCRIPT: join(process.cwd(), "e2e", "fixtures", "coordinator-session-script.json"),
       // POST /voice goes to the fake speaches above, never a real one.
       WISSEL_STT_URL: `http://127.0.0.1:${FAKE_STT_PORT}`,
       WISSEL_STT_MODEL: "Systran/faster-whisper-small",

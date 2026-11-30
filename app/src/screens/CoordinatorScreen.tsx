@@ -7,8 +7,36 @@
 // - Log: the channel outbox and the gate's decisions.
 // - Settings: roles, duties and Shadow. Each change shows the server's own
 //   confirm text first, and only "Confirm" sends it.
+//
+// When the workstream uses a coordinator session
+// (docs/SDD-coordinator-session.md §4.5), the Conversation tab is its
+// chat: the session's header (state, spend, context, Remote Control, Stop
+// and Restart), the transcript as it streams, then the message box, the
+// planned cards and the owner tasks. Without one it is as above.
 import { useCallback, useEffect, useState } from "react";
-import { eventLine, fetchWindow, fetchWorkstreams, post, type WindowData, type Workstream, type WriteResult } from "../coordinator";
+import {
+  chatItems,
+  DEFAULT_DAILY_SPEND_USD,
+  eventLine,
+  fetchSession,
+  fetchWindow,
+  fetchWorkstreams,
+  followSession,
+  lastSeq,
+  mergeEntries,
+  post,
+  sendSessionMessage,
+  sessionControl,
+  sessionUsage,
+  usesSession,
+  type ChatItem,
+  type SessionData,
+  type SessionRow,
+  type WindowData,
+  type Workstream,
+  type WriteResult,
+} from "../coordinator";
+import { Markdown } from "../markdown";
 import { routeHash } from "../routes";
 import { useProjects } from "../useProjects";
 
@@ -56,13 +84,204 @@ export interface WindowActions {
   onHold: (cardId: string) => void;
   onRelease: (cardId: string) => void;
   onRestart: (cancel: boolean) => void;
+  /** The coordinator session's Stop and Restart (session SDD §4.5). */
+  onSessionStop?: () => void;
+  onSessionRestart?: () => void;
+}
+
+const STATE_LABEL: Record<SessionRow["state"], string> = { live: "Live", idle: "Idle", starting: "Starting", stopped: "Stopped", failed: "Failed" };
+
+/** The chat's header: the state dot, spend against the cap and context
+ *  use, the Remote Control link, Stop and Restart. */
+export function SessionHeader({ row, capUsd, onStop, onRestart }: { row: SessionRow; capUsd: number; onStop?: () => void; onRestart?: () => void }) {
+  return (
+    <div className="ws-session-head" role="group" aria-label="Coordinator session">
+      <span className={`ws-session-state ws-dot-${row.state}`} aria-label={`Session ${STATE_LABEL[row.state].toLowerCase()}`}>
+        <span className="ws-dot" aria-hidden="true" /> {STATE_LABEL[row.state]}
+      </span>
+      <span className="ws-session-usage">{sessionUsage(row, capUsd)}</span>
+      {row.remoteSessionUrl && /^https:\/\//i.test(row.remoteSessionUrl) ? (
+        <a className="ws-session-remote" href={row.remoteSessionUrl} target="_blank" rel="noreferrer noopener">
+          open in Claude
+        </a>
+      ) : null}
+      <span className="ws-session-controls">
+        <button type="button" onClick={onStop} disabled={row.state === "stopped"}>
+          Stop
+        </button>
+        <button type="button" onClick={onRestart}>
+          Restart
+        </button>
+      </span>
+      {row.lastError && (row.state === "failed" || row.state === "stopped") ? <p className="ws-session-error">{row.lastError}</p> : null}
+    </div>
+  );
+}
+
+/** One chat row. */
+export function ChatLine({ item }: { item: ChatItem }) {
+  const time = <time dateTime={item.at}>{item.at.slice(11, 16)}</time>;
+  switch (item.kind) {
+    case "assistant":
+      return (
+        <li className="ws-chat-assistant" data-user-content="">
+          {time}
+          <div className="ws-chat-md">
+            <Markdown text={item.text} />
+          </div>
+        </li>
+      );
+    case "owner":
+      return (
+        <li className="ws-chat-owner" data-user-content="">
+          {time} <span className="ws-chat-text">{item.text}</span>
+        </li>
+      );
+    case "event":
+      return (
+        <li className="ws-chat-event" data-user-content="">
+          {time} <span className="ws-chat-text">{item.text}</span>
+        </li>
+      );
+    case "system":
+      return (
+        <li className="ws-chat-system">
+          {time} <span className="ws-chat-text">{item.text}</span>
+        </li>
+      );
+    case "tool":
+      return (
+        <li className="ws-chat-tool">
+          <details>
+            <summary>
+              {time} <span className="ws-tool-name">{item.name}</span>
+              {item.name === "note" && item.text !== item.name ? <span className="ws-tool-note">: {item.text}</span> : null}
+              {item.verdict ? (
+                <>
+                  {" "}
+                  <span className={`ws-chip ws-chip-${item.verdict}`} aria-label={`Gate: ${item.verdict}`}>
+                    {item.verdict}
+                  </span>
+                </>
+              ) : null}
+              {item.isError ? <span className="ws-chip ws-chip-error"> error</span> : null}
+            </summary>
+            {item.input !== undefined ? <pre className="ws-tool-input">{JSON.stringify(item.input, null, 2)}</pre> : null}
+            {item.result !== undefined ? <pre className="ws-tool-result">{item.result}</pre> : null}
+            {item.rule ? <p className="ws-tool-rule">Rule: {item.rule}</p> : null}
+          </details>
+        </li>
+      );
+  }
+}
+
+/** The session's transcript as a chat, oldest first. */
+export function SessionChat({ session }: { session: SessionData }) {
+  const items = chatItems(session.entries);
+  return (
+    <ol className="ws-chat" aria-label="Conversation">
+      {items.length === 0 ? <li className="empty">Nothing yet. The session's replies stream in here.</li> : null}
+      {items.map((it) => (
+        <ChatLine key={it.seq} item={it} />
+      ))}
+    </ol>
+  );
+}
+
+/** The planned cards with Hold, then the owner tasks with their steps. */
+function PlansAndTasks({ data, actions }: { data: WindowData; actions: WindowActions }) {
+  return (
+    <>
+      {data.plans.length > 0 ? (
+        <ul className="ws-plans" aria-label="Planned cards">
+          {data.plans.map((p) => (
+            <li key={p.id} className="ws-plan">
+              <span className="ws-plan-title">
+                {p.key ? `${p.key}: ` : ""}
+                {p.title}
+              </span>{" "}
+              <span className="ws-plan-when">{p.held ? "held" : p.startsAt ? `starts at ${p.startsAt.slice(11, 16)}` : "starting"}</span>{" "}
+              {p.held ? (
+                <button type="button" onClick={() => actions.onRelease(p.id)} aria-label={`Release: ${p.title}`}>
+                  Release
+                </button>
+              ) : (
+                <button type="button" onClick={() => actions.onHold(p.id)} aria-label={`Hold: ${p.title}`}>
+                  Hold
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <ul className="ws-owner-tasks" aria-label="Owner tasks">
+        {data.ownerTasks.map((t) => (
+          <li key={t.id} className="ws-owner-task">
+            <strong>{t.title}</strong>
+            <p>{t.why}</p>
+            <ul>
+              {t.steps.map((s, i) => (
+                <li key={i}>
+                  <label>
+                    <input type="checkbox" /> {s}
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <button type="button" onClick={() => actions.onDone(t.id)}>
+              Done{t.check ? " (runs its check)" : ""}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** Status now, Restart when idle, Cancel restart, and what Status said. */
+function QuickActions({ actions, status }: { actions: WindowActions; status?: string }) {
+  return (
+    <>
+      <div className="ws-quick" role="group" aria-label="Quick actions">
+        <button type="button" onClick={actions.onStatus}>
+          Status now
+        </button>
+        <button type="button" onClick={() => actions.onRestart(false)}>
+          Restart when idle
+        </button>
+        <button type="button" onClick={() => actions.onRestart(true)}>
+          Cancel restart
+        </button>
+      </div>
+      {status ? (
+        <pre className="ws-status" aria-label="Status">
+          {status}
+        </pre>
+      ) : null}
+    </>
+  );
 }
 
 /** The window, for one workstream's data. Pure: everything it does goes
  *  through `actions`. */
-export function WorkstreamWindow({ data, tab, projectName, actions, status }: { data: WindowData; tab: WindowTab; projectName: (id: string) => string; actions: WindowActions; status?: string }) {
+export function WorkstreamWindow({ data, tab, projectName, actions, status, session }: { data: WindowData; tab: WindowTab; projectName: (id: string) => string; actions: WindowActions; status?: string; session?: SessionData }) {
   const { ws } = data;
   const [draft, setDraft] = useState("");
+  const chat = session && usesSession(ws, session) ? session : undefined;
+  const messageBox = (
+    <form
+      className="ws-input"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        if (draft.trim()) actions.onSend(draft.trim());
+        setDraft("");
+      }}
+    >
+      <label htmlFor="ws-message">Message the coordinator</label>
+      <input id="ws-message" value={draft} onChange={(e) => setDraft(e.target.value)} />
+      <button type="submit">Send</button>
+    </form>
+  );
   return (
     <section className="coordinator" aria-label={`Coordinator for ${ws.name}`}>
       <header className="ws-head">
@@ -93,50 +312,18 @@ export function WorkstreamWindow({ data, tab, projectName, actions, status }: { 
         ))}
       </div>
       <div role="tabpanel" aria-label={TABS.find((t) => t.id === tab)!.label}>
-        {tab === "conversation" && (
+        {tab === "conversation" && chat && (
           <>
-            {data.plans.length > 0 ? (
-              <ul className="ws-plans" aria-label="Planned cards">
-                {data.plans.map((p) => (
-                  <li key={p.id} className="ws-plan">
-                    <span className="ws-plan-title">
-                      {p.key ? `${p.key}: ` : ""}
-                      {p.title}
-                    </span>{" "}
-                    <span className="ws-plan-when">{p.held ? "held" : p.startsAt ? `starts at ${p.startsAt.slice(11, 16)}` : "starting"}</span>{" "}
-                    {p.held ? (
-                      <button type="button" onClick={() => actions.onRelease(p.id)} aria-label={`Release: ${p.title}`}>
-                        Release
-                      </button>
-                    ) : (
-                      <button type="button" onClick={() => actions.onHold(p.id)} aria-label={`Hold: ${p.title}`}>
-                        Hold
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <ul className="ws-owner-tasks" aria-label="Owner tasks">
-              {data.ownerTasks.map((t) => (
-                <li key={t.id} className="ws-owner-task">
-                  <strong>{t.title}</strong>
-                  <p>{t.why}</p>
-                  <ul>
-                    {t.steps.map((s, i) => (
-                      <li key={i}>
-                        <label>
-                          <input type="checkbox" /> {s}
-                        </label>
-                      </li>
-                    ))}
-                  </ul>
-                  <button type="button" onClick={() => actions.onDone(t.id)}>
-                    Done{t.check ? " (runs its check)" : ""}
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <SessionHeader row={chat.row} capUsd={ws.coordinator?.dailySpendUsd ?? DEFAULT_DAILY_SPEND_USD} onStop={actions.onSessionStop} onRestart={actions.onSessionRestart} />
+            <SessionChat session={chat} />
+            {messageBox}
+            <PlansAndTasks data={data} actions={actions} />
+            <QuickActions actions={actions} status={status} />
+          </>
+        )}
+        {tab === "conversation" && !chat && (
+          <>
+            <PlansAndTasks data={data} actions={actions} />
             <ol className="ws-events" aria-label="Conversation">
               {data.inbox.map((e) => (
                 <li key={e.id} className={e.untrusted ? "untrusted" : undefined} data-user-content="">
@@ -144,34 +331,8 @@ export function WorkstreamWindow({ data, tab, projectName, actions, status }: { 
                 </li>
               ))}
             </ol>
-            <div className="ws-quick" role="group" aria-label="Quick actions">
-              <button type="button" onClick={actions.onStatus}>
-                Status now
-              </button>
-              <button type="button" onClick={() => actions.onRestart(false)}>
-                Restart when idle
-              </button>
-              <button type="button" onClick={() => actions.onRestart(true)}>
-                Cancel restart
-              </button>
-            </div>
-            {status ? (
-              <pre className="ws-status" aria-label="Status">
-                {status}
-              </pre>
-            ) : null}
-            <form
-              className="ws-input"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                if (draft.trim()) actions.onSend(draft.trim());
-                setDraft("");
-              }}
-            >
-              <label htmlFor="ws-message">Message the coordinator</label>
-              <input id="ws-message" value={draft} onChange={(e) => setDraft(e.target.value)} />
-              <button type="submit">Send</button>
-            </form>
+            <QuickActions actions={actions} status={status} />
+            {messageBox}
           </>
         )}
         {tab === "decisions" && (
@@ -265,6 +426,7 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
   const [error, setError] = useState<string | undefined>();
   const [confirm, setConfirm] = useState<{ message: string; send: () => Promise<WriteResult> } | undefined>();
   const [status, setStatus] = useState<string | undefined>();
+  const [session, setSession] = useState<SessionData | undefined>();
 
   const load = useCallback(() => {
     if (!workstreamId) {
@@ -274,6 +436,41 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
     fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
   }, [workstreamId]);
   useEffect(load, [load]);
+
+  // The session (docs/SDD-coordinator-session.md §4.4): the row and the
+  // last entries, then the stream from the last seq, so the chat follows
+  // as entries land. A board without a session host has no session.
+  useEffect(() => {
+    setSession(undefined);
+    if (!workstreamId) return;
+    let stop: (() => void) | undefined;
+    let gone = false;
+    fetchSession(workstreamId).then(
+      (s) => {
+        if (gone || !s) return;
+        setSession(s);
+        if (typeof EventSource === "undefined") return;
+        stop = followSession(workstreamId, lastSeq(s.entries), {
+          entry: (e) => setSession((cur) => (cur ? { ...cur, entries: mergeEntries(cur.entries, [e]) } : cur)),
+          state: (row) => setSession((cur) => (cur ? { ...cur, row } : cur)),
+        });
+      },
+      () => undefined,
+    );
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  }, [workstreamId]);
+
+  const control = async (what: "stop" | "restart") => {
+    if (!workstreamId) return;
+    setError(undefined);
+    const r = await sessionControl(workstreamId, what);
+    const row = r.kind === "done" ? (r.body as { row?: SessionRow }).row : undefined;
+    if (row) setSession((cur) => (cur ? { ...cur, row } : cur));
+    if (r.kind === "error") setError(r.message);
+  };
 
   const write = async (first: () => Promise<WriteResult>, confirmed?: () => Promise<WriteResult>) => {
     setError(undefined);
@@ -295,7 +492,10 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
         tab={tab}
         projectName={projectName}
         status={status}
+        session={session}
         actions={{
+          onSessionStop: () => void control("stop"),
+          onSessionRestart: () => void control("restart"),
           onStatus: () =>
             void fetch(`/workstreams/${w}/digest`)
               .then((r) => r.json() as Promise<{ text?: string }>)
@@ -312,7 +512,9 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
           onHold: (id) => void write(() => post(`/tasks/${encodeURIComponent(id)}/hold`)),
           onRelease: (id) => void write(() => post(`/tasks/${encodeURIComponent(id)}/release`)),
           onDone: (id) => void write(() => post(`/owner-tasks/${encodeURIComponent(id)}/done`)),
-          onSend: (text) => void write(() => post("/inbox", { text, workstreamId: data.ws.id })),
+          // In the chat, a message is a turn for the session (§4.3); it
+          // comes back as an `owner` entry on the stream.
+          onSend: (text) => void write(() => (usesSession(data.ws, session) ? sendSessionMessage(data.ws.id, text) : post("/inbox", { text, workstreamId: data.ws.id }))),
           onRole: (projectId, role) => void write(() => post(`/workstreams/${w}/projects/${encodeURIComponent(projectId)}/role`, { role }), () => post(`/workstreams/${w}/projects/${encodeURIComponent(projectId)}/role`, { role, confirm: true })),
           onDuty: (duty, owner) => void write(() => post(`/workstreams/${w}/duties/${duty}`, { owner }), () => post(`/workstreams/${w}/duties/${duty}`, { owner, confirm: true })),
           onShadow: (on) => void write(() => post("/admin/shadow", { on }), () => post("/admin/shadow", { on, confirm: true })),
