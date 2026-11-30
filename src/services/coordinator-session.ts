@@ -13,8 +13,12 @@
 // Card 4 records every input, stream-json message and state change in
 // the transcript (coordinator-transcript.ts), adds each result's cost to
 // spendTodayUsd, and the server's start, stop and restart routes drive
-// it. The mode, spend cap, sign-in rule and context refresh (card 6)
-// come later.
+// it. Card 6 adds the rest of §4.1 and §4.6: a session runs only for a
+// workstream whose `coordinator.mode` is `session`, only with sign-in on,
+// and only under its daily spend cap; decision cards take over whenever
+// it can't (judgment()). A session whose context passes 70% of the
+// model's window, or that was briefed before the last 04:00 in its
+// workstream's timezone, starts fresh with a new briefing.
 import type { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -27,7 +31,9 @@ import type { Board } from "./board.ts";
 import { StreamTranscriber, type CoordinatorTranscript, type NewTranscriptEntry } from "./coordinator-transcript.ts";
 import type { Decision } from "./decisions.ts";
 import type { NewOwnerTask, OwnerTask } from "./owner-tasks.ts";
-import type { Workstream } from "./workstreams.ts";
+import { nextRunAfter } from "../core/schedule-time.ts";
+import { authMode } from "./identity.ts";
+import { coordinatorModeOf, DEFAULT_DAILY_SPEND_USD, workstreamTimezone, type Workstream } from "./workstreams.ts";
 
 export type CoordinatorSessionState = "stopped" | "starting" | "live" | "idle" | "failed";
 
@@ -40,12 +46,22 @@ export interface CoordinatorSessionRow {
   remoteSessionUrl?: string;
   startedAt?: string;
   lastTurnAt?: string;
-  /** Reset at UTC midnight (card 6). */
+  /** Reset at UTC midnight (spendDay). */
   spendTodayUsd: number;
   /** From the last result's usage. */
   contextTokens?: number;
   lastError?: string;
+  /** The UTC day (YYYY-MM-DD) spendTodayUsd counts. */
+  spendDay?: string;
+  /** The UTC day the spend cap stopped the session; it's back the next. */
+  capDay?: string;
+  /** When the last fresh briefing went: the daily fresh start counts from it. */
+  briefedAt?: string;
 }
+
+/** Which judgment runs for a workstream now (§4.6), and why cards when
+ *  they do. The window shows it. */
+export type Judgment = { runsOn: "session" } | { runsOn: "cards"; reason: string };
 
 /** A session with no turn for this long exits; the next input resumes it. */
 export const IDLE_MS = 10 * 60 * 1000;
@@ -63,7 +79,26 @@ export const OWNER_MESSAGE_HEADER = "Message from the owner, typed in the coordi
 export const EVENTS_HEADER = "Inbox events, oldest first:";
 /** How many decisions the briefing lists. */
 export const BRIEFING_DECISIONS = 20;
-export const DEFAULT_INSTRUCTIONS_PATH = join(import.meta.dir, "..", "..", "agents", "coordinator-session.md");
+/** A model's context window, unless its name says 1M ("[1m]"). */
+export const CONTEXT_WINDOW_TOKENS = 200_000;
+/** Past this share of the window, the session starts fresh (§4.1). */
+export const CONTEXT_REFRESH_SHARE = 0.7;
+/** The daily fresh start: 04:00 in the workstream's timezone (§4.1). */
+export const DAILY_REFRESH_CRON = "0 4 * * *";
+/** How often the host checks the day's rollover and the daily fresh start
+ *  (so the 04:00 fresh start comes within this of 04:00). */
+export const TICK_MS = 5 * 60 * 1000;
+
+/** The context window of the harness's model: 1M for a "[1m]" model. */
+export const contextWindowFor = (model?: string): number => (model && /\[1m\]/i.test(model) ? 1_000_000 : CONTEXT_WINDOW_TOKENS);
+
+/** Sign-in is on (WISSEL_AUTH=tokens). The session needs it (§4.6). */
+export const signInOn = (env: Record<string, string | undefined> = process.env): boolean => authMode(env) === "tokens";
+export const SIGN_IN_REQUIRED = "the coordinator session needs sign-in on (WISSEL_AUTH=tokens): without it, anyone who can reach the board could type to the session. Decision cards carry on meanwhile.";
+
+const utcDay = (d: Date) => d.toISOString().slice(0, 10);
+
+export const DEFAULT_INSTRUCTIONS_PATH =join(import.meta.dir, "..", "..", "agents", "coordinator-session.md");
 
 // ---------------------------------------------------------------------------
 // The tools and the token (§4.2).
@@ -119,6 +154,9 @@ const OPTIONAL_COLUMNS: [name: string, ddl: string][] = [
   ["lastTurnAt", "TEXT"],
   ["contextTokens", "INTEGER"],
   ["lastError", "TEXT"],
+  ["spendDay", "TEXT"],
+  ["capDay", "TEXT"],
+  ["briefedAt", "TEXT"],
 ];
 
 type DbRow = { workstreamId: string; state: CoordinatorSessionState; spendTodayUsd: number | null } & Record<string, string | number | null>;
@@ -154,7 +192,7 @@ export class CoordinatorSessionStore {
 
 function toRow(r: DbRow): CoordinatorSessionRow {
   const row: CoordinatorSessionRow = { workstreamId: r.workstreamId, state: r.state, spendTodayUsd: r.spendTodayUsd ?? 0 };
-  for (const k of ["sessionId", "remoteSessionUrl", "startedAt", "lastTurnAt", "lastError"] as const) if (typeof r[k] === "string") row[k] = r[k] as string;
+  for (const k of ["sessionId", "remoteSessionUrl", "startedAt", "lastTurnAt", "lastError", "spendDay", "capDay", "briefedAt"] as const) if (typeof r[k] === "string") row[k] = r[k] as string;
   if (typeof r.contextTokens === "number") row.contextTokens = r.contextTokens;
   return row;
 }
@@ -354,6 +392,11 @@ export interface CoordinatorSessionDeps {
   batchMs?: number;
   backoffMs?: number[];
   stopGraceMs?: number;
+  /** Whether sign-in is on (§4.6). Default: WISSEL_AUTH=tokens in the
+   *  server's env (signInOn). */
+  signIn?: () => boolean;
+  /** How often tick() runs on its own; 0 never (tests call it). Default TICK_MS. */
+  tickMs?: number;
   clock?: () => Date;
   log?: (line: string) => void;
 }
@@ -367,17 +410,20 @@ export const SCRIPTED_SESSION_HOME = join(tmpdir(), "wissel-e2e-coordinator-sess
  * the coordinator session on a one-harness stand-in pool, its workspaces
  * under SCRIPTED_SESSION_HOME (never the real ~/.wissel), with the script
  * handed to the stand-in `claude` on the e2e PATH as FAKE_CLAUDE_SCRIPT.
+ * The e2e board runs without sign-in (every spec would need a session
+ * otherwise) on loopback, so the scripted host counts sign-in as on.
  * Unset in real use: undefined, and the host is as configured.
  */
 export function scriptedSessionDeps(env: Record<string, string | undefined>): Partial<CoordinatorSessionDeps> | undefined {
   const script = env.WISSEL_COORDINATOR_SESSION_SCRIPT;
   if (!script) return undefined;
   const harness: Harness = { id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true };
-  return { harnesses: { all: () => [harness] }, homeDir: SCRIPTED_SESSION_HOME, extraEnv: { FAKE_CLAUDE_SCRIPT: script } };
+  return { harnesses: { all: () => [harness] }, homeDir: SCRIPTED_SESSION_HOME, extraEnv: { FAKE_CLAUDE_SCRIPT: script }, signIn: () => true };
 }
 
 export type HostEvent ={ workstreamId: string; kind: "message"; message: unknown } | { workstreamId: string; kind: "state"; row: CoordinatorSessionRow };
 
+/** stop: the owner's Stop, the spend cap, or a fresh start; none restarts on its own. */
 type ExitReason = "idle" | "stop" | "shutdown";
 
 interface Live {
@@ -399,6 +445,8 @@ interface Live {
   /** The process's total_cost_usd at its last result: claude reports a
    *  running total, so each result adds only what is new. */
   costSeen: number;
+  /** The context window of the model this process runs. */
+  contextWindow: number;
 }
 
 export type StartOutcome = { ok: true } | { ok: false; error: string };
@@ -415,15 +463,65 @@ export class CoordinatorSessionHost {
   private readonly unregisterShutdown: () => void;
   private readonly clock: () => Date;
   private readonly log: (line: string) => void;
+  private tickTimer?: ReturnType<typeof setInterval>;
+  /** Fresh starts under way, so one isn't begun twice. */
+  private readonly refreshing = new Set<string>();
 
   constructor(private readonly deps: CoordinatorSessionDeps) {
     this.clock = deps.clock ?? (() => new Date());
     this.log = deps.log ?? ((l) => console.log(l));
     this.unregisterShutdown = onShutdown(() => this.shutdown());
+    const tickMs = deps.tickMs ?? TICK_MS;
+    if (tickMs > 0) {
+      this.tickTimer = setInterval(() => void this.tick(), tickMs);
+      (this.tickTimer as { unref?: () => void }).unref?.();
+    }
   }
 
+  /** The row, with today's spend: a row last spent on an earlier UTC day
+   *  starts the day at 0, and one the cap stopped is back (idle, to start
+   *  on its next input). */
   row(workstreamId: string): CoordinatorSessionRow {
-    return this.deps.store.get(workstreamId) ?? { workstreamId, state: "stopped", spendTodayUsd: 0 };
+    const row = this.deps.store.get(workstreamId);
+    if (!row) return { workstreamId, state: "stopped", spendTodayUsd: 0 };
+    const today = utcDay(this.clock());
+    if (row.spendDay === today) return row;
+    const back = row.capDay !== undefined && row.capDay !== today;
+    return this.setRow(workstreamId, { spendTodayUsd: 0, spendDay: today, ...(back ? { capDay: undefined, lastError: undefined, ...(row.state === "stopped" ? { state: "idle" as const } : {}) } : {}) });
+  }
+
+  /** The workstream's daily cap in USD. */
+  capOf(ws: Workstream | undefined): number {
+    return ws?.coordinator?.dailySpendUsd ?? DEFAULT_DAILY_SPEND_USD;
+  }
+
+  private harnessFor(): Harness | undefined {
+    // The first enabled claude-cli harness, as the channel scribe and the
+    // comment reader pick theirs.
+    return this.deps.harnesses.all().find((h) => h.enabled && h.tool === "claude-cli");
+  }
+
+  private overCap(row: CoordinatorSessionRow, ws: Workstream | undefined): boolean {
+    // A cap raised the same day lets it go on (capDay only marks that the
+    // cap stopped it, so the next day brings it back).
+    return row.spendTodayUsd >= this.capOf(ws);
+  }
+
+  /**
+   * Which judgment runs for the workstream now (§4.6). Decision cards run
+   * when its mode is `cards`, when its session is failed, over its cap or
+   * stopped, or when no claude-cli harness is free; else the session.
+   */
+  judgment(workstreamId: string): Judgment {
+    const ws = this.deps.workstreams.get(workstreamId);
+    if (!ws) return { runsOn: "cards", reason: "no such workstream" };
+    if (coordinatorModeOf(ws) !== "session") return { runsOn: "cards", reason: "the workstream is set to decision cards" };
+    const row = this.row(workstreamId);
+    if (row.state === "failed") return { runsOn: "cards", reason: `the session is failed${row.lastError ? ` (${row.lastError})` : ""}; Restart it to go back to the session` };
+    if (this.overCap(row, ws)) return { runsOn: "cards", reason: `the session reached today's spend cap of $${this.capOf(ws).toFixed(2)}; it is back after UTC midnight` };
+    if (!this.harnessFor()) return { runsOn: "cards", reason: "no claude-cli harness is free" };
+    if (row.state === "stopped" && !this.live.has(workstreamId) && !this.starting.has(workstreamId)) return { runsOn: "cards", reason: "the session is stopped; Restart it to go back to the session" };
+    return { runsOn: "session" };
   }
 
   /** Every stream-json message from a session, and every state change. */
@@ -447,6 +545,8 @@ export class CoordinatorSessionHost {
   async send(workstreamId: string, text: string): Promise<StartOutcome> {
     const row = this.row(workstreamId);
     if (row.state === "failed") return { ok: false, error: `the coordinator session is failed${row.lastError ? ` (${row.lastError})` : ""}; restart it first` };
+    const ws = this.deps.workstreams.get(workstreamId);
+    if (this.overCap(row, ws)) return { ok: false, error: `the coordinator session reached today's spend cap of $${this.capOf(ws).toFixed(2)}; decision cards run until UTC midnight` };
     const q = this.queues.get(workstreamId) ?? [];
     q.push(text);
     this.queues.set(workstreamId, q);
@@ -457,18 +557,16 @@ export class CoordinatorSessionHost {
     }
     // Exiting (idle): its exit handler starts it again for this input.
     // Waiting on a crash backoff: the retry takes the queue.
-    if (live || this.retryTimers.has(workstreamId)) return { ok: true };
+    // Starting fresh: the new process takes the queue after its briefing.
+    if (live || this.retryTimers.has(workstreamId) || this.refreshing.has(workstreamId)) return { ok: true };
     return this.start(workstreamId);
   }
 
-  /** Whether the workstream's session is in use: running, or a row that
-   *  is starting, live or idle (it resumes on its next input). Stopped,
-   *  failed or never started is not, and the workstream stays on decision
-   *  cards. `coordinator.mode` (card 6) joins this check later. */
+  /** Whether the workstream's judgment runs in its session now (its mode
+   *  is `session` and nothing sends it to cards: judgment()). An idle
+   *  session counts: it resumes on its next input. */
   inUse(workstreamId: string): boolean {
-    if (this.live.has(workstreamId) || this.starting.has(workstreamId)) return true;
-    const state = this.deps.store.get(workstreamId)?.state;
-    return state === "starting" || state === "live" || state === "idle";
+    return this.judgment(workstreamId).runsOn === "session";
   }
 
   /** One inbox event's text. Events arriving within the batch window
@@ -556,7 +654,7 @@ export class CoordinatorSessionHost {
   /** Clears a failed session (and its crash count) and starts it again. */
   async restart(workstreamId: string): Promise<StartOutcome> {
     await this.stop(workstreamId);
-    this.setRow(workstreamId, { lastError: undefined });
+    this.setRow(workstreamId, { lastError: undefined, capDay: undefined });
     return this.start(workstreamId);
   }
 
@@ -566,6 +664,7 @@ export class CoordinatorSessionHost {
     // Events still batching are dropped: the inbox has already settled
     // them, and nothing new starts now. They are context only; triage-red,
     // which needs an answer, goes unbatched through sendTurn.
+    this.stopTicking();
     this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
     for (const [id, live] of this.live) void this.endProcess(id, live, "shutdown");
@@ -574,9 +673,85 @@ export class CoordinatorSessionHost {
   /** Stops everything and unhooks from the server's shutdown. Tests. */
   async dispose(): Promise<void> {
     this.unregisterShutdown();
+    this.stopTicking();
     this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
     await Promise.all([...this.live].map(([id, live]) => this.endProcess(id, live, "shutdown")));
+  }
+
+  private stopTicking(): void {
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = undefined;
+  }
+
+  /**
+   * The host's clock (every TICK_MS): each row's spend rolls over at UTC
+   * midnight, and a session briefed before the last 04:00 in its
+   * workstream's timezone starts fresh (§4.1). A running session waits
+   * for its turn to end; an idle one only forgets its session id, so its
+   * next input starts it fresh and nothing runs meanwhile.
+   */
+  async tick(): Promise<void> {
+    const now = this.clock();
+    for (const stored of this.deps.store.list()) {
+      const id = stored.workstreamId;
+      const row = this.row(id);
+      const ws = this.deps.workstreams.get(id);
+      if (!ws || !row.sessionId) continue;
+      const since = row.briefedAt ?? row.startedAt;
+      if (!since || nextRunAfter(DAILY_REFRESH_CRON, workstreamTimezone(ws), new Date(since)) > now) continue;
+      const live = this.live.get(id);
+      if (live?.busy || live?.exiting || this.starting.has(id)) continue;
+      await this.freshStart(id, `the daily fresh start (04:00 ${workstreamTimezone(ws)})`);
+    }
+  }
+
+  /**
+   * Stops the session and starts it fresh (§4.1): no --resume, a new
+   * briefing. The transcript keeps the history and the board the state.
+   * A session not running only drops its session id, so its next input
+   * starts it fresh.
+   */
+  private async freshStart(workstreamId: string, why: string): Promise<void> {
+    if (this.refreshing.has(workstreamId)) return;
+    this.refreshing.add(workstreamId);
+    try {
+      this.record(workstreamId, { kind: "system", text: `Fresh start: ${why}`, data: { fresh: why } });
+      const live = this.live.get(workstreamId);
+      if (live) {
+        await this.endProcess(workstreamId, live, "stop");
+        this.revokeToken(live);
+      }
+      this.setRow(workstreamId, { sessionId: undefined, contextTokens: undefined, remoteSessionUrl: undefined });
+      if (live) {
+        const r = await this.start(workstreamId);
+        if (!r.ok) this.log(`coordinator session ${workstreamId}: fresh start refused: ${r.error}`);
+      }
+    } finally {
+      this.refreshing.delete(workstreamId);
+    }
+  }
+
+  /** The spend cap is reached (§4.6): the session stops for the day, its
+   *  waiting input is dropped (the inbox's handlers have it as code, and
+   *  decision cards take over), and an owner task says so. */
+  private async stopForCap(workstreamId: string, ws: Workstream, live: Live): Promise<void> {
+    const cap = this.capOf(ws);
+    const spent = this.row(workstreamId).spendTodayUsd;
+    this.queues.delete(workstreamId);
+    const batch = this.eventBatches.get(workstreamId);
+    if (batch) clearTimeout(batch.timer);
+    this.eventBatches.delete(workstreamId);
+    await this.endProcess(workstreamId, live, "stop");
+    this.revokeToken(live);
+    const lastError = `stopped for the day: today's spend $${spent.toFixed(2)} reached the cap of $${cap.toFixed(2)}; decision cards run until UTC midnight`;
+    this.setRow(workstreamId, { state: "stopped", capDay: utcDay(this.clock()), lastError });
+    this.log(`coordinator session ${ws.name}: ${lastError}`);
+    await this.raiseOwnerTask({
+      title: `The coordinator session for ${ws.name} reached its daily spend cap`,
+      why: `The coordinator session for ${ws.name} spent $${spent.toFixed(2)} today, reaching its cap of $${cap.toFixed(2)}. It has stopped for the day and decision cards have taken over. It is back after UTC midnight.`,
+      steps: ["Nothing, if the cap is right: the session is back tomorrow", `To go on today, raise the cap: PATCH /workstreams/${ws.id} {"coordinator": {"mode": "session", "dailySpendUsd": <more>}}, then Restart the session`],
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -648,9 +823,17 @@ export class CoordinatorSessionHost {
   private async doStart(workstreamId: string): Promise<StartOutcome> {
     const ws = this.deps.workstreams.get(workstreamId);
     if (!ws) return { ok: false, error: "no such workstream" };
-    // The first enabled claude-cli harness, as the channel scribe and the
-    // comment reader pick theirs.
-    const harness = this.deps.harnesses.all().find((h) => h.enabled && h.tool === "claude-cli");
+    // §4.6: only a workstream set to `session`, only with sign-in on, and
+    // only under its daily cap. Each refusal says why; the row keeps its
+    // state, and decision cards carry on.
+    if (coordinatorModeOf(ws) !== "session") return { ok: false, error: `this workstream is set to decision cards; set its mode to session first (PATCH /workstreams/${ws.id} {"coordinator": {"mode": "session"}})` };
+    if (!(this.deps.signIn ?? (() => signInOn()))()) {
+      this.setRow(workstreamId, { lastError: SIGN_IN_REQUIRED });
+      return { ok: false, error: SIGN_IN_REQUIRED };
+    }
+    const today = this.row(workstreamId);
+    if (this.overCap(today, ws)) return { ok: false, error: `today's spend $${today.spendTodayUsd.toFixed(2)} has reached the cap of $${this.capOf(ws).toFixed(2)}; the session is back after UTC midnight, or raise coordinator.dailySpendUsd` };
+    const harness = this.harnessFor();
     if (!harness) {
       const error = "no enabled claude-cli harness to run the coordinator session on";
       this.setRow(workstreamId, { state: "stopped", lastError: error });
@@ -700,7 +883,7 @@ export class CoordinatorSessionHost {
     // without credentials, so no token from the server's own env leaks in.
     const env = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: workstreamId, ...(this.deps.extraEnv ?? {}) };
 
-    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", transcriber: new StreamTranscriber(), costSeen: 0, ...(creds?.ok ? { revoke: creds.revoke } : {}) };
+    const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", transcriber: new StreamTranscriber(), costSeen: 0, contextWindow: contextWindowFor(harness.model), ...(creds?.ok ? { revoke: creds.revoke } : {}) };
     let proc: SessionProcess;
     try {
       proc = (this.deps.spawn ?? spawnSessionProcess)(cmd, {
@@ -727,6 +910,7 @@ export class CoordinatorSessionHost {
 
     proc.write(remoteControlRequestLine(`wissel coordinator: ${ws.name}`.slice(0, 80)));
     if (briefing) {
+      this.setRow(workstreamId, { briefedAt: this.clock().toISOString() });
       this.record(workstreamId, { kind: "system", text: "Briefing sent: a fresh session, briefed from the board", data: { briefing } });
       live.busy = true;
       live.inFlight = briefing;
@@ -802,15 +986,30 @@ export class CoordinatorSessionHost {
     }
     live.busy = false;
     live.inFlight = undefined;
+    const answeredBriefing = live.briefing === true;
     live.briefing = false;
     if (m.is_error !== true) this.crashes.delete(workstreamId);
-    this.setRow(workstreamId, {
+    const row = this.setRow(workstreamId, {
       ...(m.is_error !== true ? { state: "live" as const } : {}),
       lastTurnAt: this.clock().toISOString(),
       ...(typeof m.session_id === "string" && m.session_id ? { sessionId: m.session_id } : {}),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(spent > 0 ? { spendTodayUsd: this.row(workstreamId).spendTodayUsd + spent } : {}),
     });
+    // §4.6: the cap reached stops it for the day; cards take over.
+    const ws = this.deps.workstreams.get(workstreamId);
+    if (ws && this.overCap(row, ws)) {
+      void this.stopForCap(workstreamId, ws, live);
+      return;
+    }
+    // §4.1: past 70% of the model's window, a fresh start. Input waiting
+    // goes after the new briefing. Never right after a briefing: a fresh
+    // start couldn't shrink that, and would only loop.
+    const window = live.contextWindow;
+    if (!answeredBriefing && contextTokens !== undefined && contextTokens > CONTEXT_REFRESH_SHARE * window) {
+      void this.freshStart(workstreamId, `the context reached ${Math.round((contextTokens / window) * 100)}% of the model's ${Math.round(window / 1000)}k window`);
+      return;
+    }
     this.pump(workstreamId, live);
     if (!live.busy) this.armIdle(workstreamId, live);
   }

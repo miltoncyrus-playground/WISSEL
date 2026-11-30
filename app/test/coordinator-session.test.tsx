@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
-import { chatItems, followSession, mergeEntries, sessionStreamUrl, sessionUsage, usesSession, type EventSourceLike, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
+import { chatItems, followSession, judgmentLine, mergeEntries, sessionStreamUrl, sessionUsage, usesSession, type EventSourceLike, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
 import { Markdown } from "../src/markdown";
-import { SessionHeader, WorkstreamWindow, type WindowActions } from "../src/screens/CoordinatorScreen";
+import { JudgmentBar, SessionHeader, WorkstreamWindow, type WindowActions } from "../src/screens/CoordinatorScreen";
 
 // docs/SDD-coordinator-session.md §4.5, card 5: the Conversation tab as the
 // coordinator session's chat, its header, and the stream follower.
@@ -40,7 +40,8 @@ const data: WindowData = {
   shadow: false,
 };
 const noop: WindowActions = { onTab: () => {}, onFlip: () => {}, onDone: () => {}, onSend: () => {}, onRole: () => {}, onDuty: () => {}, onShadow: () => {}, onStatus: () => {}, onRestart: () => {}, onHold: () => {}, onRelease: () => {} };
-const render = (s?: SessionData) => renderToStaticMarkup(<WorkstreamWindow data={data} tab="conversation" projectName={() => "shop"} actions={noop} session={s} />);
+/** The window of a workstream in mode session (card 6), unless `ws` says otherwise. */
+const render = (s?: SessionData, ws: WindowData["ws"] = { ...data.ws, coordinator: { mode: "session" } }) => renderToStaticMarkup(<WorkstreamWindow data={{ ...data, ws }} tab="conversation" projectName={() => "shop"} actions={noop} session={s} />);
 
 describe("chatItems", () => {
   test("tool calls fold their result and gate verdict in; turn results show only when they failed", () => {
@@ -95,9 +96,14 @@ describe("the chat", () => {
     expect(html).toContain("Rotate the key");
   });
 
-  test("without a session, the tab is today's: the inbox in words, no chat, no session header", () => {
-    for (const s of [undefined, { row: { workstreamId: "ws1", state: "stopped" as const, spendTodayUsd: 0 }, entries: [] }]) {
-      const html = render(s);
+  test("without a session host, or in mode cards, the tab is today's: the inbox in words, no chat, no session header", () => {
+    const cases: [SessionData | undefined, WindowData["ws"] | undefined][] = [
+      [undefined, undefined],
+      [{ row: { workstreamId: "ws1", state: "stopped", spendTodayUsd: 0 }, entries: [] }, data.ws],
+      [session, { ...data.ws, coordinator: { mode: "cards" } }],
+    ];
+    for (const [s, ws] of cases) {
+      const html = render(s, ws);
       expect(html).toContain('class="ws-events"');
       expect(html).toContain("PR #9: ready");
       expect(html).not.toContain('class="ws-chat"');
@@ -105,7 +111,7 @@ describe("the chat", () => {
     }
   });
 
-  test("a stopped session with a transcript still shows its chat, so Restart is at hand", () => {
+  test("in mode session a stopped session still shows its chat, so Restart is at hand", () => {
     const html = render({ row: { ...row, state: "stopped" }, entries });
     expect(html).toContain('class="ws-chat"');
     expect(html).toContain("Stopped");
@@ -181,16 +187,56 @@ describe("the header", () => {
   });
 });
 
-describe("usesSession", () => {
+describe("usesSession: the mode decides (card 6)", () => {
   const ws = data.ws;
-  test("no session host, or a session never started: today's tab", () => {
+  test("no session host, no mode, or mode cards: today's tab, whatever the row or transcript", () => {
     expect(usesSession(ws, undefined)).toBe(false);
-    expect(usesSession(ws, { row: { workstreamId: "ws1", state: "stopped", spendTodayUsd: 0 }, entries: [] })).toBe(false);
+    expect(usesSession({ ...ws, coordinator: { mode: "session" } }, undefined)).toBe(false);
+    expect(usesSession(ws, { row: { workstreamId: "ws1", state: "idle", spendTodayUsd: 0 }, entries: [entries[0]!] })).toBe(false);
+    expect(usesSession({ ...ws, coordinator: { mode: "cards" } }, { row: { workstreamId: "ws1", state: "live", spendTodayUsd: 0 }, entries: [entries[0]!] })).toBe(false);
   });
-  test("a session running or with a transcript, or mode session: the chat", () => {
-    expect(usesSession(ws, { row: { workstreamId: "ws1", state: "idle", spendTodayUsd: 0 }, entries: [] })).toBe(true);
-    expect(usesSession(ws, { row: { workstreamId: "ws1", state: "stopped", spendTodayUsd: 0 }, entries: [entries[0]!] })).toBe(true);
+  test("mode session: the chat, even stopped with no transcript", () => {
     expect(usesSession({ ...ws, coordinator: { mode: "session" } }, { row: { workstreamId: "ws1", state: "stopped", spendTodayUsd: 0 }, entries: [] })).toBe(true);
+  });
+});
+
+describe("which judgment runs, and the mode switch (card 6)", () => {
+  const sessionWs = { ...data.ws, coordinator: { mode: "session" as const } };
+  const win = (ws: WindowData["ws"], s: SessionData | undefined, actions: WindowActions = noop) => renderToStaticMarkup(<WorkstreamWindow data={{ ...data, ws }} tab="conversation" projectName={() => "shop"} actions={actions} session={s} />);
+
+  test("the session in use: says so, and offers decision cards", () => {
+    const html = win(sessionWs, { ...session, judgment: { runsOn: "session" } });
+    expect(html).toContain('role="group" aria-label="Judgment"');
+    expect(html).toContain("Judgment runs in the coordinator session.");
+    expect(html).toContain(">Use decision cards</button>");
+  });
+
+  test("cards while the mode is session: says why (failed, over the cap, no harness)", () => {
+    for (const reason of ["the session is failed (claude exited 3); Restart it to go back to the session", "the session reached today's spend cap of $5.00; it is back after UTC midnight", "no claude-cli harness is free"]) {
+      const html = win(sessionWs, { ...session, judgment: { runsOn: "cards", reason } });
+      expect(html).toContain(`Judgment runs as decision cards: ${reason.replaceAll("'", "&#x27;")}.`);
+      // Still the session's chat, so its header and Restart are at hand.
+      expect(html).toContain('class="ws-chat"');
+    }
+    expect(judgmentLine({ runsOn: "cards", reason: "no claude-cli harness is free" })).toBe("Judgment runs as decision cards: no claude-cli harness is free.");
+  });
+
+  test("mode cards: today's tab, saying cards run, with a switch to the session; no session host: no switch", () => {
+    const html = win(data.ws, { ...session, judgment: { runsOn: "cards", reason: "the workstream is set to decision cards" } });
+    expect(html).toContain("Judgment runs as decision cards: the workstream is set to decision cards.");
+    expect(html).toContain(">Use the coordinator session</button>");
+    expect(html).toContain('class="ws-events"');
+    expect(html).not.toContain('class="ws-chat"');
+    expect(win(data.ws, undefined)).not.toContain('aria-label="Judgment"');
+  });
+
+  test("the switch sends the other mode", () => {
+    const sent: string[] = [];
+    const bar = (ws: WindowData["ws"]) => JudgmentBar({ ws, onMode: (m) => void sent.push(m) }) as unknown as { props: { children: unknown[] } };
+    const click = (ws: WindowData["ws"]) => ((bar(ws).props.children[2] as { props: { onClick: () => void } }).props.onClick());
+    click(sessionWs);
+    click(data.ws);
+    expect(sent).toEqual(["cards", "session"]);
   });
 });
 

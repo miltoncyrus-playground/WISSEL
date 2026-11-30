@@ -23,8 +23,8 @@ export interface Workstream {
   chat?: { adapter: string; channel: string };
   quietHours?: { start: string; end: string; timezone: string };
   digests?: { cron: string; timezone: string }[];
-  /** docs/SDD-coordinator-session.md §3: set by card 6. */
-  coordinator?: { mode: "session" | "cards"; dailySpendUsd?: number };
+  /** docs/SDD-coordinator-session.md §3: how judgment runs. Unset is cards. */
+  coordinator?: { mode: CoordinatorMode; dailySpendUsd?: number };
 }
 
 export interface Decision {
@@ -128,8 +128,8 @@ export async function fetchWindow(id: string): Promise<WindowData> {
  *  words, shown before anything changes), or why it was refused. */
 export type WriteResult = { kind: "done"; body: unknown } | { kind: "confirm"; message: string } | { kind: "error"; message: string };
 
-export async function post(path: string, body?: unknown): Promise<WriteResult> {
-  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+export async function post(path: string, body?: unknown, method: "POST" | "PATCH" = "POST"): Promise<WriteResult> {
+  const res = await fetch(path, { method, headers: { "content-type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   let data: Record<string, unknown> = {};
   try {
     data = (await res.json()) as Record<string, unknown>;
@@ -145,6 +145,10 @@ export async function post(path: string, body?: unknown): Promise<WriteResult> {
 // The coordinator session (docs/SDD-coordinator-session.md §3, §4.4, §4.5).
 
 export type SessionState = "stopped" | "starting" | "live" | "idle" | "failed";
+export type CoordinatorMode = "session" | "cards";
+
+/** Which judgment runs now, and why cards when they do (§4.6). */
+export type Judgment = { runsOn: "session" } | { runsOn: "cards"; reason: string };
 
 export interface SessionRow {
   workstreamId: string;
@@ -156,6 +160,9 @@ export interface SessionRow {
   spendTodayUsd: number;
   contextTokens?: number;
   lastError?: string;
+  spendDay?: string;
+  capDay?: string;
+  briefedAt?: string;
 }
 
 export type TranscriptKind = "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result";
@@ -172,6 +179,7 @@ export interface TranscriptEntry {
 export interface SessionData {
   row: SessionRow;
   entries: TranscriptEntry[];
+  judgment?: Judgment;
 }
 
 /** The daily cap when the workstream sets none (§4.6). */
@@ -190,6 +198,15 @@ export async function fetchSession(id: string): Promise<SessionData | undefined>
 
 /** POST .../session/start, /stop or /restart: the row as it is after. */
 export const sessionControl = (id: string, what: "start" | "stop" | "restart") => post(`/workstreams/${encodeURIComponent(id)}/session/${what}`);
+
+/** PATCH /workstreams/:id {coordinator: {mode}}: a policy revision
+ *  (policy.edit). The server keeps a cap already set. */
+export const setCoordinatorMode = (id: string, mode: CoordinatorMode) => post(`/workstreams/${encodeURIComponent(id)}`, { coordinator: { mode } }, "PATCH");
+
+/** The line saying which judgment runs (§4.6). */
+export function judgmentLine(j: Judgment): string {
+  return j.runsOn === "session" ? "Judgment runs in the coordinator session." : `Judgment runs as decision cards: ${j.reason}.`;
+}
 
 /** POST .../session/messages: a turn marked as the owner's. */
 export const sendSessionMessage = (id: string, text: string) => post(`/workstreams/${encodeURIComponent(id)}/session/messages`, { text });
@@ -263,13 +280,11 @@ export function followSession(
   };
 }
 
-/** Whether the Conversation tab is the session's chat: a session that is
- *  or was running here (state other than stopped, or a transcript).
- *  `coordinator.mode` (card 6) joins this later. */
+/** Whether the Conversation tab is the session's chat: the workstream's
+ *  mode is `session` on a board with a session host (§4.5). In mode
+ *  `cards` the tab is today's. */
 export function usesSession(ws: Workstream, session: SessionData | undefined): boolean {
-  if (!session) return false;
-  if (ws.coordinator?.mode === "session") return true;
-  return session.row.state !== "stopped" || session.entries.length > 0;
+  return session !== undefined && ws.coordinator?.mode === "session";
 }
 
 /** A gate verdict as the chip shows it (§4.5). */

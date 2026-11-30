@@ -48,6 +48,13 @@ test.describe("Coordinator session chat", () => {
     await expect(window.locator("ol.ws-events")).toHaveCount(1);
     await expect(window.getByRole("group", { name: "Coordinator session" })).toHaveCount(0);
     await expect(window.locator("ol.ws-chat")).toHaveCount(0);
+    // The window says cards run, and why; the session can't start on cards.
+    const judgment = window.getByRole("group", { name: "Judgment" });
+    await expect(judgment).toContainText("Judgment runs as decision cards: the workstream is set to decision cards.");
+    await expect(judgment.getByRole("button", { name: "Use the coordinator session" })).toBeVisible();
+    const refused = await request.post(`/workstreams/${ws.id}/session/start`);
+    expect(refused.status()).toBe(409);
+    expect((await refused.json()).error).toContain("set to decision cards");
   });
 
   test("turn it on, the briefing streams in with its gate chip, a message gets its answer, Stop and Restart", async ({ page, request }) => {
@@ -57,10 +64,20 @@ test.describe("Coordinator session chat", () => {
     const window = page.getByRole("region", { name: `Coordinator for ${ws.name}` });
     await expect(window.locator("ol.ws-events")).toHaveCount(1);
 
+    // Switch the mode to session in the window: the chat replaces today's
+    // tab, and the window says cards run until the session is started.
+    const judgment = window.getByRole("group", { name: "Judgment" });
+    await judgment.getByRole("button", { name: "Use the coordinator session" }).click();
+    await expect(window.locator("ol.ws-chat")).toHaveCount(1);
+    await expect(window.locator("ol.ws-events")).toHaveCount(0);
+    await expect(judgment).toContainText("Judgment runs as decision cards: the session is stopped");
+    expect((await (await request.get(`/workstreams/${ws.id}`)).json()).coordinator).toEqual({ mode: "session" });
+
     // Turn the session on. The page already open follows the stream, so
-    // the chat appears and the briefing reply streams in without a reload.
+    // the briefing reply streams in without a reload.
     const started = await request.post(`/workstreams/${ws.id}/session/start`);
     expect(started.ok()).toBe(true);
+    await expect(judgment).toContainText("Judgment runs in the coordinator session.");
     const chat = window.getByRole("list", { name: "Conversation" });
     await expect(chat.locator(".ws-chat-assistant").first()).toContainText("I read the board", { timeout: 15_000 });
     // Markdown, escaped: bold is bold, an HTML tag is text.
@@ -101,5 +118,12 @@ test.describe("Coordinator session chat", () => {
     await page.reload();
     await expect(chat.locator(".ws-chat-owner")).toContainText("Hold the export until CI is green");
     await expect(chat.locator(".ws-chat-tool").first().getByLabel("Gate: allowed")).toBeVisible();
+
+    // Back to decision cards: today's tab, and the session stopped.
+    await judgment.getByRole("button", { name: "Use decision cards" }).click();
+    await expect(window.locator("ol.ws-events")).toHaveCount(1);
+    await expect(window.locator("ol.ws-chat")).toHaveCount(0);
+    await expect(judgment).toContainText("the workstream is set to decision cards");
+    expect((await (await request.get(`/workstreams/${ws.id}/session`)).json()).row.state).toBe("stopped");
   });
 });
