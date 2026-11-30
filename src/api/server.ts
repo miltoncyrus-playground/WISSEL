@@ -52,7 +52,8 @@ import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimit
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
-import { CoordinatorSessionHost, CoordinatorSessionStore } from "../services/coordinator-session.ts";
+import { CoordinatorSessionHost, CoordinatorSessionStore, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
+import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
  *  cards (card 16) take them, most kinds are recorded only. A dirty PR is
@@ -230,6 +231,10 @@ export interface CreateAppOptions {
    *  §4.3), as the inbox and the messages route see it. Unset: one is
    *  made on a SQLite board. Tests pass their own. */
   coordinatorSession?: SessionInbox;
+  /** Overrides for the server's own session host (when
+   *  `coordinatorSession` is unset): tests and e2e point `command` at the
+   *  stand-in claude. */
+  coordinatorSessionDeps?: Partial<CoordinatorSessionDeps>;
   /** A card run's own credentials (identity card 8), for the orchestrator. */
   cardCredentials?: (task: TaskCard) => { env: Record<string, string>; revoke: () => void } | undefined;
   /** The host guard (docs/SDD-coordinator.md §4.12). Unset: one is made
@@ -795,13 +800,18 @@ export function createApp(
   const gateLog = board instanceof SqliteBoard ? new GateLog(board.db) : undefined;
   const decisions = board instanceof SqliteBoard ? new DecisionStore(board.db) : undefined;
   // The coordinator session host (docs/SDD-coordinator-session.md §4.1,
-  // §4.3). Nothing starts a session yet (card 4), so until one is
-  // configured or live every workstream stays on decision cards.
+  // §4.3, §4.4). A session runs once started (POST .../session/start);
+  // until then, or while it's stopped or failed, the workstream stays on
+  // decision cards. Its transcript is kept in coordinator_transcript.
+  const coordinatorTranscript = board instanceof SqliteBoard ? new CoordinatorTranscript(board.db) : undefined;
   const coordinatorSession: SessionInbox | undefined =
     opts.coordinatorSession ??
     (board instanceof SqliteBoard && workstreams && ownerTasks && decisions
-      ? new CoordinatorSessionHost({ store: new CoordinatorSessionStore(board.db), workstreams, projects: () => projects.list(), board: board as Board, ownerTasks, decisions, harnesses })
+      ? new CoordinatorSessionHost({ store: new CoordinatorSessionStore(board.db), workstreams, projects: () => projects.list(), board: board as Board, ownerTasks, decisions, harnesses, transcript: coordinatorTranscript, ...opts.coordinatorSessionDeps })
       : undefined);
+  // The controls and the transcript need the real host, not a stand-in inbox.
+  const sessionHost = coordinatorSession instanceof CoordinatorSessionHost ? coordinatorSession : undefined;
+  const sessionTranscript = opts.coordinatorSessionDeps?.transcript ?? coordinatorTranscript;
   // Red checks on a workstream card's PR start a triage-red decision card
   // (docs/SDD-coordinator.md §4.4), once per head (the event id), or,
   // while the workstream's session is in use, a turn for the session.
@@ -1901,6 +1911,32 @@ export function createApp(
           if (!coordinatorSession.inUse(ws.id)) return json({ error: "this workstream has no coordinator session in use; it runs on decision cards" }, 409);
           const sent = await coordinatorSession.sendOwnerMessage(ws.id, body.text.trim());
           return sent.ok ? json({ sent: true }, 202) : json({ error: sent.error }, 409);
+        }
+        // The session's row and transcript (§4.4 of
+        // docs/SDD-coordinator-session.md), board.read like every read:
+        // the row and the last TRANSCRIPT_PAGE entries, then SSE from a
+        // seq so a reload or a second device catches up and follows.
+        if (seg.length === 3 && seg[2] === "session" && req.method === "GET") {
+          if (!sessionHost) return notFound();
+          return json({ row: sessionHost.row(ws.id), entries: sessionTranscript?.last(ws.id, TRANSCRIPT_PAGE) ?? [] });
+        }
+        if (seg.length === 4 && seg[2] === "session" && seg[3] === "stream" && req.method === "GET") {
+          if (!sessionHost || !sessionTranscript) return notFound();
+          const raw = url.searchParams.get("after") ?? req.headers.get("last-event-id");
+          const after = raw === null ? sessionTranscript.lastSeq(ws.id) : Number(raw);
+          if (!Number.isInteger(after) || after < 0) return json({ error: "after must be a seq: a whole number, 0 or more" }, 400);
+          return sessionTranscriptStream(ws.id, after, sessionTranscript, sessionHost);
+        }
+        // Start, stop and restart (§4.4): policy.edit on the workstream
+        // (WRITE_ROUTES). Each answers with the row as it is after.
+        if (seg.length === 4 && seg[2] === "session" && (seg[3] === "start" || seg[3] === "stop" || seg[3] === "restart") && req.method === "POST") {
+          if (!sessionHost) return notFound();
+          if (seg[3] === "stop") {
+            await sessionHost.stop(ws.id);
+            return json({ row: sessionHost.row(ws.id) });
+          }
+          const r = seg[3] === "start" ? await sessionHost.start(ws.id) : await sessionHost.restart(ws.id);
+          return r.ok ? json({ row: sessionHost.row(ws.id) }) : json({ error: r.error, row: sessionHost.row(ws.id) }, 409);
         }
         if (seg.length === 3 && seg[2] === "inbox" && req.method === "GET") {
           return json(inbox?.list({ workstreamId: ws.id, unhandled: url.searchParams.get("unhandled") === "1", limit: Number(url.searchParams.get("limit") ?? 200) }) ?? []);
@@ -3307,6 +3343,47 @@ function taskOutputStream(taskId: string, board: { events?: import("node:events"
       connection: "keep-alive",
     },
   });
+}
+
+/**
+ * SSE of one workstream's coordinator transcript
+ * (docs/SDD-coordinator-session.md §4.4), the pattern taskOutputStream
+ * uses: every entry after `after` first, then each new one as it is
+ * appended. Both happen synchronously with no `await` between them (the
+ * store is SQLite), so no entry lands in neither or both. Each entry goes
+ * as `id: <seq>`, so an EventSource reconnecting sends Last-Event-ID and
+ * resumes where it was. The row goes as a named `state` event on each
+ * state change, for the header.
+ */
+function sessionTranscriptStream(workstreamId: string, after: number, transcript: CoordinatorTranscript, host: CoordinatorSessionHost): Response {
+  const encoder = new TextEncoder();
+  const entryEvent = `entry:${workstreamId}`;
+  let entryListener: ((e: TranscriptEntry) => void) | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let last = after;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(": connected\n\n"));
+      const send = (e: TranscriptEntry) => {
+        if (e.seq <= last) return;
+        last = e.seq;
+        controller.enqueue(encoder.encode(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`));
+      };
+      for (const e of transcript.after(workstreamId, after)) send(e);
+      entryListener = send;
+      transcript.events.on(entryEvent, entryListener);
+      unsubscribe = host.subscribe((e) => {
+        if (e.kind === "state" && e.workstreamId === workstreamId) controller.enqueue(encoder.encode(`event: state\ndata: ${JSON.stringify(e.row)}\n\n`));
+      });
+    },
+    cancel() {
+      if (entryListener) transcript.events.off(entryEvent, entryListener);
+      entryListener = undefined;
+      unsubscribe?.();
+      unsubscribe = undefined;
+    },
+  });
+  return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" } });
 }
 
 /** The bundle board.html imports to mount the editor inside its shell

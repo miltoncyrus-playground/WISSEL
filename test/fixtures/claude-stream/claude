@@ -20,13 +20,20 @@
 // Script: { sessionId?, remoteControl?: "ok" | "refuse" | "silent",
 //   untrusted?: boolean, crashOnStart?: boolean, turns?: Turn[],
 //   spawns?: Script[] }
-// Turn: { text?, toolCall?: { name, input }, delayMs?, crash?: boolean,
-//   costUsd?, inputTokens?, outputTokens? }
+// Turn: { text?, textParts?: string[], toolCall?: { name, input, result? },
+//   delayMs?, crash?: boolean, costUsd?, inputTokens?, outputTokens? }
+// - textParts: the reply as several assistant events of one message (the
+//   same message.id), as claude streams a message block by block.
+// - toolCall.result: the tool_result content (a string, or an object sent
+//   as its JSON text, e.g. a propose_action verdict). Default "ok".
+// - costUsd: this turn's cost. The result's total_cost_usd is the
+//   process's running total, as claude reports it.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 interface Turn {
   text?: string;
-  toolCall?: { name: string; input: unknown };
+  textParts?: string[];
+  toolCall?: { name: string; input: unknown; result?: unknown };
   delayMs?: number;
   crash?: boolean;
   costUsd?: number;
@@ -66,6 +73,7 @@ if (script.crashOnStart) {
 }
 
 let turnIndex = 0;
+let totalCost = 0;
 let initSent = false;
 let chain: Promise<void> = Promise.resolve();
 
@@ -92,14 +100,16 @@ async function answerTurn(userText: string): Promise<void> {
     process.stderr.write(`stand-in: crashing on turn ${n}\n`);
     process.exit(2);
   }
-  const text = turn.text ?? `reply ${n}: ${userText.slice(0, 80)}`;
+  const text = turn.textParts ? turn.textParts.join("") : (turn.text ?? `reply ${n}: ${userText.slice(0, 80)}`);
   if (turn.toolCall) {
     const id = `toolu_${n}`;
-    out({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
-    out({ type: "user", session_id: sessionId, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } });
+    out({ type: "assistant", session_id: sessionId, message: { id: `msg_${n}_tool`, role: "assistant", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
+    const r = turn.toolCall.result ?? "ok";
+    out({ type: "user", session_id: sessionId, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: typeof r === "string" ? r : JSON.stringify(r) }] }] } });
   }
-  out({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text }] } });
+  for (const part of turn.textParts ?? [text]) out({ type: "assistant", session_id: sessionId, message: { id: `msg_${n}`, role: "assistant", content: [{ type: "text", text: part }] } });
   const inputTokens = turn.inputTokens ?? 1000 * n;
+  totalCost += turn.costUsd ?? 0.01;
   out({
     type: "result",
     subtype: "success",
@@ -107,7 +117,7 @@ async function answerTurn(userText: string): Promise<void> {
     result: text,
     session_id: sessionId,
     num_turns: n,
-    total_cost_usd: turn.costUsd ?? 0.01,
+    total_cost_usd: Math.round(totalCost * 1e6) / 1e6,
     usage: { input_tokens: inputTokens, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: turn.outputTokens ?? 50 },
   });
 }
