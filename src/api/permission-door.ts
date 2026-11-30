@@ -4,7 +4,7 @@
 // check: the route table (WRITE_ROUTES) says what a write needs and where
 // it lands; a write it doesn't declare is the owner's alone.
 import type { GrantStore, Place, PlaceFrom } from "../services/permissions.ts";
-import { requirementFor } from "../services/permissions.ts";
+import { coordinatorReaches, requirementFor } from "../services/permissions.ts";
 import { OWNER_PRINCIPAL_ID } from "../services/authorization.ts";
 import { callerOf, principalOf } from "./sign-in.ts";
 
@@ -37,6 +37,14 @@ export function withPermissions(inner: Fetch, opts: PermissionDoorOptions): Fetc
       const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
       const own = (req.method === "GET" || req.method === "HEAD") && ((parts[0] === "tasks" && parts[1] === card) || url.pathname === "/me");
       if (!own) return deny("a card's token reaches only its own card, to read");
+      permitted.add(req);
+      return inner(req);
+    }
+    // The coordinator session's token reaches its workstream's reads and
+    // its one gated write (docs/SDD-coordinator-session.md §4.2).
+    const coordinator = callerOf(req)?.coordinatorOf;
+    if (coordinator) {
+      if (!coordinatorReaches(req.method, url.pathname, coordinator)) return deny("a coordinator's token reads the board and acts only through POST /workstreams/<its own>/actions");
       permitted.add(req);
       return inner(req);
     }
