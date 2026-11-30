@@ -214,7 +214,7 @@ describe("which judgment runs, and the mode switch (card 6)", () => {
   test("cards while the mode is session: says why (failed, over the cap, no harness)", () => {
     for (const reason of ["the session is failed (claude exited 3); Restart it to go back to the session", "the session reached today's spend cap of $5.00; it is back after UTC midnight", "no claude-cli harness is free"]) {
       const html = win(sessionWs, { ...session, judgment: { runsOn: "cards", reason } });
-      expect(html).toContain(`Judgment runs as decision cards: ${reason.replaceAll("'", "&#x27;")}.`);
+      expect(html).toContain(`Judgment runs as decision cards: ${reason.split("'").join("&#x27;")}.`);
       // Still the session's chat, so its header and Restart are at hand.
       expect(html).toContain('class="ws-chat"');
     }
