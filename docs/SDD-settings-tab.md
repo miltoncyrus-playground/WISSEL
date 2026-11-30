@@ -75,7 +75,8 @@ Outcome:
   `WISSEL_MODELS_CACHE_PATH`, `WISSEL_INTEGRATIONS_PATH`,
   `WISSEL_AUDIO_DIR`.
 - **Set once, or by tools:** `WISSEL_OWNER_HANDLE`, `WISSEL_SUPERVISOR`,
-  `WISSEL_COMMIT`, `WISSEL_CONCIERGE_SCRIPT` (e2e), and the CLI's
+  `WISSEL_COMMIT`, `WISSEL_CONCIERGE_SCRIPT` (e2e),
+  `WISSEL_COORDINATOR_SESSION_SCRIPT` (e2e), and the CLI's
   `WISSEL_API_URL` and `WISSEL_TOKEN`.
 
 The tab shows each with its value at start. Paths and URLs are shown;

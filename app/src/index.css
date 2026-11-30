@@ -765,6 +765,33 @@ a.result-text:hover { text-decoration: underline; }
 .ws-plans { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .ws-plan { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .ws-plan-when { color: var(--muted, #666); }
+/* The coordinator session's chat (docs/SDD-coordinator-session.md §4.5). */
+.ws-session-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; border: 1px solid var(--rule, #ddd); padding: 8px 12px; }
+.ws-session-state { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; }
+.ws-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted, #999); display: inline-block; }
+.ws-dot-live .ws-dot { background: #1a9e55; }
+.ws-dot-idle .ws-dot { background: #8a8f98; }
+.ws-dot-starting .ws-dot { background: #d4a017; }
+.ws-dot-stopped .ws-dot { background: transparent; border: 2px solid var(--muted, #999); width: 6px; height: 6px; }
+.ws-dot-failed .ws-dot { background: var(--danger, #b00020); }
+.ws-session-usage { color: var(--muted, #666); }
+.ws-session-controls { display: inline-flex; gap: 6px; margin-left: auto; }
+.ws-session-error { flex-basis: 100%; margin: 0; color: var(--danger, #b00020); }
+.ws-chat { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ws-chat time { color: var(--muted, #666); font-size: 0.85em; margin-right: 6px; }
+.ws-chat-assistant .ws-chat-md > :first-child { margin-top: 0; }
+.ws-chat-assistant .ws-chat-md > :last-child { margin-bottom: 0; }
+.ws-chat-assistant pre { white-space: pre-wrap; background: var(--surface, #f6f6f6); padding: 8px; overflow-x: auto; }
+.ws-chat-owner { justify-self: end; max-width: 80%; background: var(--surface, #f0f4ff); border-radius: 12px; padding: 6px 12px; text-align: right; white-space: pre-wrap; }
+.ws-chat-event, .ws-chat-system { color: var(--muted, #666); font-size: 0.9em; }
+.ws-chat-tool summary { cursor: pointer; color: var(--muted, #555); }
+.ws-tool-name { font-family: var(--mono, monospace); }
+.ws-tool-input, .ws-tool-result { white-space: pre-wrap; background: var(--surface, #f6f6f6); padding: 6px 8px; margin: 4px 0; overflow-x: auto; font-size: 0.85em; }
+.ws-chip { display: inline-block; border-radius: 999px; padding: 0 8px; font-size: 0.8em; border: 1px solid currentColor; }
+.ws-chip-allowed { color: #1a7f45; }
+.ws-chip-asked { color: #8a6d00; }
+.ws-chip-queued { color: #2f5fb3; }
+.ws-chip-denied, .ws-chip-error { color: var(--danger, #b00020); }
 
 /* Embedded in the board's coordinator dock: the screen alone. */
 .shell.is-embedded { display: block; min-height: 100vh; }

@@ -9,7 +9,7 @@ import { DecisionStore, type Decision } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
 import { HarnessPool } from "../src/core/harness-pool.ts";
 import type { Project, TaskCard } from "../src/core/types.ts";
-import { buildBriefing, claudeTrustsFolder, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
+import { buildBriefing, claudeTrustsFolder, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, SCRIPTED_SESSION_HOME, scriptedSessionDeps, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
 
 // docs/SDD-coordinator-session.md §4.1, §6, card 1: the session host,
 // driven by the multi-turn stand-in claude. No model is called.
@@ -357,5 +357,22 @@ describe("coordinator_sessions table", () => {
     store.update("w", { state: "live", sessionId: "s1", contextTokens: 42, lastError: "x" });
     expect(store.update("w", { lastError: undefined })).toEqual({ workstreamId: "w", state: "live", spendTodayUsd: 0, sessionId: "s1", contextTokens: 42 });
     expect(store.list().map((r) => r.workstreamId)).toEqual(["old", "w"]);
+  });
+});
+
+describe("WISSEL_COORDINATOR_SESSION_SCRIPT (e2e only)", () => {
+  test("unset or empty: no overrides, the host runs as configured", () => {
+    expect(scriptedSessionDeps({})).toBeUndefined();
+    expect(scriptedSessionDeps({ WISSEL_COORDINATOR_SESSION_SCRIPT: "" })).toBeUndefined();
+  });
+
+  test("set: one claude-cli stand-in harness, a temp home, and the script handed to the stand-in", () => {
+    const deps = scriptedSessionDeps({ WISSEL_COORDINATOR_SESSION_SCRIPT: "/x/script.json" })!;
+    expect(deps.harnesses!.all()).toEqual([{ id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true }]);
+    expect(deps.homeDir).toBe(SCRIPTED_SESSION_HOME);
+    expect(SCRIPTED_SESSION_HOME.startsWith(tmpdir())).toBe(true);
+    expect(deps.extraEnv).toEqual({ FAKE_CLAUDE_SCRIPT: "/x/script.json" });
+    // Nothing else is overridden: the real spawn, trust check and command.
+    expect(Object.keys(deps).sort()).toEqual(["extraEnv", "harnesses", "homeDir"]);
   });
 });
