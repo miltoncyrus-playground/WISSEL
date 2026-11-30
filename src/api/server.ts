@@ -39,6 +39,7 @@ import { detectSupervisor, RestartWhenIdle } from "../services/restart-when-idle
 import { HostGuard, readHost, thresholdsFromEnv, hostGuardOn } from "../services/host-guard.ts";
 import { PR_WATCH_INTERVAL_MS, PrWatcher } from "../services/pr-watcher.ts";
 import { MERGE_FORWARD_LABEL, mergeForward } from "../services/merge-forward.ts";
+import { ConflictResume } from "../services/conflict-resume.ts";
 import { docCommentReader, readOwnerComments, type CommentReader } from "../services/owner-comments.ts";
 import { isHeld, holdCard, planHoldMinutes, planStartsAt, plannedCards, releaseCard } from "../services/plan-hold.ts";
 import { buildDigest, DigestRuns, dueDigests } from "../services/digests.ts";
@@ -990,8 +991,15 @@ export function createApp(
     // A dirty PR is brought up to date with main (card 10).
     onDirty: (card) => mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d) => onConflictGaveUp(c, r, d) }, card),
   });
+  // An auto-merge that conflicted, with no PR yet, merges again once its
+  // conflict integrator has finished (src/services/conflict-resume.ts).
+  // Runs on the PR watcher's clock.
+  const conflictResume = new ConflictResume({ board: board as Board, registry, merge: mergeContext });
   timers.prWatch = restartable(
-    everyInterval(() => void prWatcher.tick().catch((e) => console.error(`pr watcher: ${(e as Error).message}`))),
+    everyInterval(() => {
+      void prWatcher.tick().catch((e) => console.error(`pr watcher: ${(e as Error).message}`));
+      void conflictResume.tick().catch((e) => console.error(`conflict resume: ${(e as Error).message}`));
+    }),
     PR_WATCH_INTERVAL_MS,
     "prWatch",
     timerSource,
@@ -1975,9 +1983,13 @@ export function createApp(
       }
 
       // The PR watcher (docs/SDD-coordinator.md §4.7): every watched
-      // card's PR as last seen; POST looks again now.
+      // card's PR as last seen; POST looks again now (and merges again
+      // any auto-merge whose conflict integrator has finished).
       if (url.pathname === "/admin/pr-watch") {
-        if (req.method === "POST") await prWatcher.tick();
+        if (req.method === "POST") {
+          await prWatcher.tick();
+          await conflictResume.tick();
+        }
         if (req.method !== "GET" && req.method !== "POST") return json({ error: "use GET or POST" }, 405);
         const cards = (await board.list()).filter((c) => c.pr);
         return json(cards.map((c) => ({ taskId: c.id, title: c.title, ...(c.key ? { key: c.key } : {}), pr: c.pr })));
