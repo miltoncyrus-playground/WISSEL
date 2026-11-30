@@ -1,7 +1,8 @@
 # The checks every pull request into main must pass (required by the
 # "main" ruleset). The same gates as HANDOVER-PACK.md: typecheck, the
-# unit tests and the app's tests. The Playwright suite stays local for
-# now: it needs a browser and runs for several minutes.
+# unit tests and the app's tests, plus the front-end builds the board runs
+# at start-up. The Playwright suite stays local for now: it needs a
+# browser and runs for several minutes.
 name: CI
 
 on:
@@ -43,3 +44,10 @@ jobs:
       - name: App tests
         working-directory: app
         run: npx --no-install vitest run
+      # The board's start-up (`bun run serve`) builds both front ends first,
+      # and each build runs its own tsc over src and test. A type error
+      # there passes the steps above but stops the service from starting.
+      - name: Front-end builds (as at board start-up)
+        run: |
+          bun run build:editor
+          bun run build:app
