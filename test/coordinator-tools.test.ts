@@ -348,7 +348,7 @@ describe("the host", () => {
     new AuthorizationLog(board.db).ensureOwner("milton");
     const identity = new IdentityStore(board.db);
     const workstreams = new WorkstreamStore(board.db);
-    const created = workstreams.create({ name: "Checkout", projects: [{ projectId: "p1", role: "decide", decideAlone: [], mustAsk: [], never: [] }] });
+    const created = workstreams.create({ name: "Checkout", projects: [{ projectId: "p1", role: "decide", decideAlone: [], mustAsk: [], never: [] }], coordinator: { mode: "session" } });
     if (!created.ok) throw new Error(created.error);
     const scriptPath = join(dir, "script.json");
     writeFileSync(scriptPath, JSON.stringify(script));
@@ -370,6 +370,8 @@ describe("the host", () => {
       spawn: (cmd, opts) => (envs.push(opts.env), spawnSessionProcess(cmd, opts)),
       isTrusted: async () => true,
       instructions: async () => "STANDING INSTRUCTIONS",
+      signIn: () => true,
+      tickMs: 0,
       log: () => {},
     });
     const ws = created.workstream;
