@@ -19,7 +19,7 @@ import { coordinatorPrincipalId, coordinatorReaches, GrantStore, isCoordinatorPr
 import { WorkstreamStore, type Workstream } from "../src/services/workstreams.ts";
 import { callTool, gateChip, httpClient, TOOLS, type ToolResult } from "../src/mcp/wissel-coordinator.ts";
 
-const MCP_TOOL_NAMES = ["board_state", "card", "propose_action", "ask_owner", "post_channel", "note"];
+const MCP_TOOL_NAMES = ["board_state", "card", "propose_action", "ask_owner", "post_channel", "note", "wissel_inbox"];
 
 // docs/SDD-coordinator-session.md §4.2, §4.6, §6, card 2: the Wissel MCP
 // tools and the coordinator token, against the real permission door, the

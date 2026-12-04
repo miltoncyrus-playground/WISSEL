@@ -25,6 +25,10 @@
 // - The transcript (§4.4, card 4): a TranscriptTail per live session reads
 //   claude's session JSONL into the transcript store, and its usage into
 //   spendTodayUsd and contextTokens; the spend cap stops the session.
+// - Input (§4.3, card 3): queued, never typed. While the session is idle
+//   and its prompt line is empty, a one-line nudge ("2 new events. Call
+//   wissel_inbox.") goes in as a bracketed paste; the session reads the
+//   payload, fenced, through the wissel_inbox tool (takeInbox).
 //
 // CLI version (§9). NOT YET CHECKED on the real CLI: see the checklist in
 // scripts/spike-coordinator-tmux.ts. The stand-in's interactive mode
@@ -59,6 +63,67 @@ export const BRIEFING_FILE = "briefing.md";
 export const HOOKS_FILE = "wissel-hooks.json";
 /** The first turn of a fresh session (§4.1). */
 export const FIRST_TURN = "Read the briefing and say you are ready.";
+
+/** How often a waiting nudge checks the prompt again (§4.3). */
+export const PROMPT_RETRY_MS = 5000;
+/** How long a nudge waits for an empty prompt before it goes to the chat
+ *  view instead, until the session's next Stop (§4.3). */
+export const PROMPT_WAIT_MS = 2 * 60 * 1000;
+/** The MCP tool the nudge names (src/mcp/wissel-coordinator.ts, §4.6). */
+export const INBOX_TOOL_NAME = "wissel_inbox";
+/** How every nudge ends. */
+export const NUDGE_TAIL = `Call ${INBOX_TOOL_NAME}.`;
+
+/** What one queued input holds: events, an owner message, or a request
+ *  of its own (sendTurn, e.g. triage-red). Read from the headers
+ *  CoordinatorSessionHost puts on what it sends. */
+export interface InputCounts {
+  events: number;
+  owner: number;
+  requests: number;
+}
+
+export function inputCounts(text: string): InputCounts {
+  if (text.startsWith(OWNER_MESSAGE_HEADER)) return { events: 0, owner: 1, requests: 0 };
+  if (text.startsWith(EVENTS_HEADER)) {
+    // One "- " line per event (sessionEventText); a fenced payload is
+    // pretty JSON, whose lines never start with "- ".
+    const n = text.split("\n").filter((l) => l.startsWith("- ")).length;
+    return { events: Math.max(1, n), owner: 0, requests: 0 };
+  }
+  return { events: 0, owner: 0, requests: 1 };
+}
+
+/** The one line pasted into the session instead of the payload (§4.3),
+ *  e.g. "3 new events and 1 owner message. Call wissel_inbox." */
+export function nudgeText(texts: string[]): string {
+  const c = texts.map(inputCounts).reduce((a, b) => ({ events: a.events + b.events, owner: a.owner + b.owner, requests: a.requests + b.requests }), { events: 0, owner: 0, requests: 0 });
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const parts = [...(c.events ? [plural(c.events, "new event")] : []), ...(c.owner ? [plural(c.owner, "owner message")] : []), ...(c.requests ? [plural(c.requests, "request")] : [])];
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : (parts[0] ?? "Nothing new");
+  return `${list}. ${NUDGE_TAIL}`;
+}
+
+/** A prompt line: an optional box edge, then ">" (or "❯"), then what is
+ *  typed. */
+const PROMPT_LINE = /^\s*[│┃|]?\s*[>❯]\s?(.*)$/;
+
+/**
+ * Whether the pane's prompt line is empty (§4.3): the last prompt line on
+ * the screen has nothing after its ">", box edges aside. No prompt line
+ * at all counts as not empty, so Wissel waits rather than type into
+ * something it can't read. The stand-in pins this shape; the real CLI's
+ * prompt (a placeholder shown in an empty prompt, say) is for card 1's
+ * spike to check (§9).
+ */
+export function promptLineEmpty(screen: string): boolean {
+  const lines = screen.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = PROMPT_LINE.exec(lines[i]!.replace(/\s+$/, ""));
+    if (m) return m[1]!.replace(/\s*[│┃|]\s*$/, "").trim() === "";
+  }
+  return false;
+}
 
 /** The tmux session's name: "wissel-coord-<first 8 of workstreamId>". */
 export const tmuxSessionName = (workstreamId: string): string => `wissel-coord-${workstreamId.slice(0, 8)}`;
@@ -280,6 +345,10 @@ export interface TmuxHostOptions extends TmuxOptions {
   hooksSettings?: (ws: Workstream, folder: string) => Record<string, unknown>;
   /** The transcript tailer's poll (§4.4). Default TAIL_POLL_MS. */
   tailPollMs?: number;
+  /** Default PROMPT_RETRY_MS. */
+  promptRetryMs?: number;
+  /** Default PROMPT_WAIT_MS. */
+  promptWaitMs?: number;
 }
 
 /** What the tmux host borrows from CoordinatorSessionHost. */
@@ -318,6 +387,26 @@ interface TmuxLive {
   /** Texts Wissel pasted (and the first turn) not yet seen in the JSONL:
    *  their user lines are not the owner's (wisselInput). */
   pasted: string[];
+  /** Hook order: the seq of the last UserPromptSubmit and the last Stop.
+   *  Idle needs the Stop after the prompt (or no prompt seen yet). */
+  hookSeq: number;
+  promptSeq: number;
+  stopSeq: number;
+  /** The pump running now, and whether it should run once more after. */
+  pumping?: Promise<void>;
+  pumpAgain?: boolean;
+  /** Waiting for an empty prompt: since when, and the next check. */
+  promptSince?: number;
+  promptTimer?: ReturnType<typeof setTimeout>;
+  /** The wait ran out and the nudge went to the chat view: the next Stop
+   *  tries again. */
+  gaveUp?: boolean;
+}
+
+/** One queued input: the payload, and whether a nudge has named it. */
+interface QueuedInput {
+  text: string;
+  announced: boolean;
 }
 
 /** How many pasted texts are remembered for the tailer. */
@@ -337,14 +426,15 @@ export function wisselInput(pasted: string[], text: string): WisselInput | undef
   const i = pasted.findIndex((p) => squash(p) === t);
   if (i >= 0) pasted.splice(i, 1);
   if (t === FIRST_TURN) return "event";
-  if (i >= 0 || t.startsWith(squash(EVENTS_HEADER)) || t.startsWith(squash(OWNER_MESSAGE_HEADER))) return "recorded";
+  // A nudge (§4.3): what it names was recorded when it was sent.
+  if (i >= 0 || t.startsWith(squash(EVENTS_HEADER)) || t.startsWith(squash(OWNER_MESSAGE_HEADER)) || t.endsWith(NUDGE_TAIL)) return "recorded";
   return undefined;
 }
 
 export class TmuxSessionHost {
   readonly tmux: Tmux;
   private readonly live = new Map<string, TmuxLive>();
-  private readonly queues = new Map<string, string[]>();
+  private readonly queues = new Map<string, QueuedInput[]>();
   private readonly crashes = new Map<string, number>();
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly opts: TmuxHostOptions;
@@ -363,8 +453,17 @@ export class TmuxSessionHost {
     return this.retryTimers.has(workstreamId);
   }
 
+  /** Input waiting for the session to read it with wissel_inbox. */
   queued(workstreamId: string): string[] {
-    return [...(this.queues.get(workstreamId) ?? [])];
+    return (this.queues.get(workstreamId) ?? []).map((q) => q.text);
+  }
+
+  /** wissel_inbox (§4.6): everything waiting, oldest first, taken off the
+   *  queue (delivered on read). */
+  takeInbox(workstreamId: string): string[] {
+    const q = this.queued(workstreamId);
+    this.queues.delete(workstreamId);
+    return q;
   }
 
   state(workstreamId: string): CoordinatorSessionRow {
@@ -379,16 +478,17 @@ export class TmuxSessionHost {
   /** Queues `text` without starting anything. */
   enqueue(workstreamId: string, text: string): void {
     const q = this.queues.get(workstreamId) ?? [];
-    q.push(text);
+    q.push({ text, announced: false });
     this.queues.set(workstreamId, q);
   }
 
-  /** Queues `text` for the next idle moment. Not running: starts it. */
+  /** Queues `text` and nudges the session at the next idle moment with an
+   *  empty prompt. Not running: starts it. */
   async send(workstreamId: string, text: string): Promise<StartOutcome> {
     this.enqueue(workstreamId, text);
     const live = this.live.get(workstreamId);
     if (live && !live.stopping) {
-      await this.pump(workstreamId);
+      await this.pump(workstreamId, "send");
       return { ok: true };
     }
     if (live || this.retryTimers.has(workstreamId)) return { ok: true };
@@ -498,7 +598,7 @@ export class TmuxSessionHost {
   }
 
   private adopt(ws: Workstream, harness: Harness, folder: string, name: string, resumed: boolean): TmuxLive {
-    const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false, pasted: resumed ? [] : [FIRST_TURN] };
+    const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false, pasted: resumed ? [] : [FIRST_TURN], hookSeq: 0, promptSeq: 0, stopSeq: 0 };
     this.live.set(ws.id, live);
     this.watch(ws.id, live);
     this.follow(ws.id, live);
@@ -569,6 +669,7 @@ export class TmuxSessionHost {
   private unwatch(live: TmuxLive): void {
     if (live.poll) clearInterval(live.poll);
     live.poll = undefined;
+    this.endPromptWait(live);
     live.waiter?.cancel();
     live.waiter = undefined;
   }
@@ -673,9 +774,11 @@ export class TmuxSessionHost {
         break;
       }
       case "UserPromptSubmit":
+        live.promptSeq = ++live.hookSeq;
         this.ctx.setRow(workstreamId, { busy: true });
         break;
       case "Stop":
+        live.stopSeq = ++live.hookSeq;
         this.crashes.delete(workstreamId);
         this.ctx.setRow(workstreamId, { busy: false, state: "live", lastTurnAt: this.ctx.clock().toISOString() });
         // The turn's lines (and its usage, for the cap) before more input.
@@ -685,30 +788,100 @@ export class TmuxSessionHost {
       default:
         return ok;
     }
-    await this.pump(workstreamId);
+    await this.pump(workstreamId, input.hook_event_name === "Stop" ? "stop" : "send");
     return ok;
   }
 
-  /** Pastes what is queued as one turn, when live and not busy. Card 3
-   *  replaces the payload with a short nudge and the empty-prompt check. */
-  private async pump(workstreamId: string): Promise<void> {
+  /** Idle (§4.3): no turn running, and the last Stop came after the last
+   *  UserPromptSubmit (or none has come since this board adopted it). */
+  private idle(row: CoordinatorSessionRow, live: TmuxLive): boolean {
+    return row.state === "live" && !row.busy && (live.promptSeq === 0 || live.stopSeq > live.promptSeq);
+  }
+
+  /** Nudges the session about the queued input, one pump at a time; a
+   *  call while one runs makes it run once more after. A Stop clears an
+   *  earlier give-up (the wait for an empty prompt ran out). */
+  private pump(workstreamId: string, from: "stop" | "send" | "retry"): Promise<void> {
     const live = this.live.get(workstreamId);
-    if (!live || live.stopping) return;
-    const row = this.ctx.row(workstreamId);
-    if (row.state !== "live" || row.busy) return;
+    if (!live || live.stopping) return Promise.resolve();
+    if (from === "stop") live.gaveUp = false;
+    if (live.pumping) {
+      live.pumpAgain = true;
+      return live.pumping;
+    }
+    live.pumping = (async () => {
+      do {
+        live.pumpAgain = false;
+        await this.nudge(workstreamId, live);
+      } while (live.pumpAgain && !live.stopping && this.live.get(workstreamId) === live);
+    })().finally(() => {
+      live.pumping = undefined;
+    });
+    return live.pumping;
+  }
+
+  /**
+   * Input while idle (§4.3). Only when the session is idle, only when the
+   * prompt line is empty, and only a one-line nudge naming what waits,
+   * never the payload: the session reads that with wissel_inbox. The nudge
+   * goes as a bracketed paste, then Enter. A prompt with text in it (someone
+   * attached is typing) is checked again every PROMPT_RETRY_MS; after
+   * PROMPT_WAIT_MS the nudge goes to the chat view instead, and the next
+   * Stop tries again. Input a nudge already named waits for wissel_inbox
+   * without another nudge, until new input comes.
+   */
+  private async nudge(workstreamId: string, live: TmuxLive): Promise<void> {
+    if (live.stopping || live.gaveUp || this.live.get(workstreamId) !== live) return;
+    if (!this.idle(this.ctx.row(workstreamId), live)) return;
     const q = this.queues.get(workstreamId) ?? [];
-    if (q.length === 0) return;
-    const text = q.splice(0).join("\n\n");
+    const fresh = q.filter((i) => !i.announced);
+    if (fresh.length === 0) return this.endPromptWait(live);
+    const empty = promptLineEmpty(await this.tmux.capture(live.name));
+    if (live.stopping || this.live.get(workstreamId) !== live || !this.idle(this.ctx.row(workstreamId), live)) return;
+    const pending = this.queues.get(workstreamId) ?? [];
+    if (pending.length === 0) return this.endPromptWait(live);
+    const text = nudgeText(pending.map((i) => i.text));
+    if (!empty) return this.waitForPrompt(workstreamId, live, text);
+    this.endPromptWait(live);
+    const named = pending.filter((i) => !i.announced);
+    for (const i of named) i.announced = true;
     this.ctx.setRow(workstreamId, { busy: true });
     live.pasted.push(text);
     if (live.pasted.length > PASTED_MEMORY) live.pasted.shift();
     if (!(await this.tmux.pasteAndSubmit(live.name, text))) {
       const i = live.pasted.lastIndexOf(text);
       if (i >= 0) live.pasted.splice(i, 1);
-      this.queues.set(workstreamId, [text, ...(this.queues.get(workstreamId) ?? [])]);
+      for (const n of named) n.announced = false;
       this.ctx.setRow(workstreamId, { busy: false });
-      this.ctx.log(`coordinator session ${live.ws.name}: the paste into ${live.name} failed; the input waits`);
+      this.ctx.log(`coordinator session ${live.ws.name}: the nudge into ${live.name} failed; the input waits`);
     }
+  }
+
+  /** The prompt has text: check again soon, or, once the wait is over,
+   *  post the nudge to the chat view and wait for the next Stop. */
+  private waitForPrompt(workstreamId: string, live: TmuxLive, text: string): void {
+    const now = Date.now();
+    live.promptSince ??= now;
+    const waitMs = this.opts.promptWaitMs ?? PROMPT_WAIT_MS;
+    if (now - live.promptSince >= waitMs) {
+      this.endPromptWait(live);
+      live.gaveUp = true;
+      this.ctx.record(workstreamId, { kind: "system", text: `${text} (Not typed into the terminal: its prompt had text in it for ${Math.round(waitMs / 1000)}s, so someone attached is typing there. Wissel tries again when the session's next turn ends.)`, data: { nudge: text } });
+      this.ctx.log(`coordinator session ${live.ws.name}: the prompt in ${live.name} kept its text; the nudge went to the chat view`);
+      return;
+    }
+    if (live.promptTimer) return;
+    live.promptTimer = setTimeout(() => {
+      live.promptTimer = undefined;
+      void this.pump(workstreamId, "retry");
+    }, this.opts.promptRetryMs ?? PROMPT_RETRY_MS);
+    (live.promptTimer as { unref?: () => void }).unref?.();
+  }
+
+  private endPromptWait(live: TmuxLive): void {
+    if (live.promptTimer) clearTimeout(live.promptTimer);
+    live.promptTimer = undefined;
+    live.promptSince = undefined;
   }
 
   /** Stop: /exit, a wait, then kill-session. Also for a session this

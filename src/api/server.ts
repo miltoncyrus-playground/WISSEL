@@ -2000,6 +2000,15 @@ export function createApp(
           const out = await sessionHost.hook(ws.id, input);
           return out.ok ? json(out.output) : json({ error: out.error }, 409);
         }
+        // wissel_inbox (docs/SDD-coordinator-tmux.md §4.6): the session
+        // takes the input waiting for it, fenced as a turn would carry it,
+        // and marks it delivered. A write (it empties the queue), so this
+        // workstream's coordinator token only (WRITE_ROUTES, `service`).
+        if (seg.length === 4 && seg[2] === "session" && seg[3] === "inbox" && req.method === "POST") {
+          if (callerOf(req)?.coordinatorOf !== ws.id) return json({ error: "this route takes only this workstream's coordinator token" }, 403);
+          if (!sessionHost) return notFound();
+          return json({ items: sessionHost.inbox(ws.id) });
+        }
         // Start, stop and restart (§4.4): policy.edit on the workstream
         // (WRITE_ROUTES). Each answers with the row as it is after.
         if (seg.length === 4 && seg[2] === "session" && (seg[3] === "start" || seg[3] === "stop" || seg[3] === "restart") && req.method === "POST") {

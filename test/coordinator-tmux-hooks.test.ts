@@ -248,9 +248,10 @@ describe.skipIf(!HAVE_TMUX || !HAVE_CURL)("the hooks in a tmux session", () => {
     // Input sent meanwhile waits for the Stop.
     await t.host.send(t.ws.id, "queued while busy");
     expect(t.host.queued(t.ws.id)).toEqual(["queued while busy"]);
-    await waitFor(() => t.inputs().length === 3, 10_000, "the queued turn after the Stop");
-    expect(t.inputs().map((e) => e.text)).toEqual([expect.any(String), "typed by hand", "queued while busy"]);
+    await waitFor(() => t.inputs().length === 3, 10_000, "the nudge after the Stop");
+    expect(t.inputs().map((e) => e.text)).toEqual([expect.any(String), "typed by hand", "1 request. Call wissel_inbox."]);
     await waitFor(() => t.host.row(t.ws.id).busy === false, 10_000, "idle after the last Stop");
+    expect(t.host.inbox(t.ws.id)).toEqual(["queued while busy"]);
     expect(t.host.queued(t.ws.id)).toEqual([]);
   });
 
