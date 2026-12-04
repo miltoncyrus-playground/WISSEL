@@ -12,7 +12,13 @@
 //   "-">/<id>.jsonl, a user and an assistant line per turn.
 // - Runs the command hooks of the --settings file, with claude's hook
 //   input on stdin: SessionStart (source startup or resume),
-//   UserPromptSubmit (prompt), PreToolUse (a turn's toolCall), Stop.
+//   UserPromptSubmit (prompt), PreToolUse (a turn's toolCall), Stop. A
+//   PreToolUse hook that exits 2 or answers permissionDecision "deny"
+//   keeps the tool from running, as claude does; the reason goes in the
+//   tool_result.
+// - FAKE_CLAUDE_LOG also gets {event:"hook", hook, status, stdout} per hook
+//   command, and {event:"tool-denied", tool, reason} or
+//   {event:"tool-ran", tool} per tool call.
 // - A prompt given as the last argument is the first turn.
 // - /exit exits 0. /remote-control prints a session URL, or that it's not
 //   available (script.remoteControl "refuse").
@@ -84,12 +90,30 @@ export async function runInteractive(argv: string[], script: InteractiveScript, 
     process.exit(3);
   }
 
-  const runHook = (event: string, extra: Record<string, unknown> = {}, tool?: string) => {
+  /** Runs the event's command hooks. Returns the first denial, as claude
+   *  reads one: exit 2 (stderr is the reason) or a PreToolUse
+   *  permissionDecision "deny" on stdout. */
+  const runHook = (event: string, extra: Record<string, unknown> = {}, tool?: string): { denied: string } | undefined => {
     const input = JSON.stringify({ session_id: sessionId, transcript_path: transcriptPath, cwd, hook_event_name: event, ...extra });
+    let denial: { denied: string } | undefined;
     for (const group of hooks[event] ?? []) {
       if (tool && group.matcher && group.matcher !== "*" && !new RegExp(`^(${group.matcher})$`).test(tool)) continue;
-      for (const h of group.hooks ?? []) if (h.type === "command") spawnSync("sh", ["-c", h.command], { input, env: process.env, stdio: ["pipe", "ignore", "ignore"] });
+      for (const h of group.hooks ?? []) {
+        if (h.type !== "command") continue;
+        const r = spawnSync("sh", ["-c", h.command], { input, env: process.env, stdio: ["pipe", "pipe", "pipe"], encoding: "utf8" });
+        log({ event: "hook", hook: event, status: r.status, stdout: r.stdout });
+        if (r.status === 2) denial ??= { denied: r.stderr.trim() };
+        else if (r.status === 0 && r.stdout.trim().startsWith("{")) {
+          try {
+            const out = JSON.parse(r.stdout) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+            if (out.hookSpecificOutput?.permissionDecision === "deny") denial ??= { denied: out.hookSpecificOutput.permissionDecisionReason ?? "" };
+          } catch {
+            // not JSON: plain output, as claude takes it
+          }
+        }
+      }
     }
+    return denial;
   };
   const entry = (e: Record<string, unknown>) => appendFileSync(transcriptPath, `${JSON.stringify({ sessionId, cwd, uuid: randomUUID(), timestamp: new Date().toISOString(), ...e })}\n`);
 
@@ -121,11 +145,19 @@ export async function runInteractive(argv: string[], script: InteractiveScript, 
       process.exit(2);
     }
     if (turn.toolCall) {
-      runHook("PreToolUse", { tool_name: turn.toolCall.name, tool_input: turn.toolCall.input }, turn.toolCall.name);
+      const denial = runHook("PreToolUse", { tool_name: turn.toolCall.name, tool_input: turn.toolCall.input }, turn.toolCall.name);
       const id = `toolu_${n}`;
       entry({ type: "assistant", message: { id: `msg_${n}_tool`, role: "assistant", model: script.model ?? "stand-in", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
-      const r = turn.toolCall.result ?? "ok";
-      entry({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: typeof r === "string" ? r : JSON.stringify(r) }] } });
+      if (denial) {
+        // Denied by a hook: the tool doesn't run, the model sees the reason.
+        log({ event: "tool-denied", tool: turn.toolCall.name, reason: denial.denied });
+        say(`  ⎿ ${turn.toolCall.name} denied: ${denial.denied}`);
+        entry({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: true, content: denial.denied }] } });
+      } else {
+        log({ event: "tool-ran", tool: turn.toolCall.name });
+        const r = turn.toolCall.result ?? "ok";
+        entry({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: typeof r === "string" ? r : JSON.stringify(r) }] } });
+      }
     }
     const reply = turn.text ?? `reply ${n}: ${text.replace(/\s+/g, " ").slice(0, 80)}`;
     totalCost += turn.costUsd ?? 0.01;

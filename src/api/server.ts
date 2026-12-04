@@ -54,7 +54,8 @@ import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimit
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
-import { CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, TICK_MS as COORDINATOR_TICK_MS, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
+import { coordinatorCredentials, CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, TICK_MS as COORDINATOR_TICK_MS, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
+import { coordinatorToolAllowed, preToolUseDeny, type SessionHookInput } from "../services/coordinator-tmux.ts";
 import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
@@ -1974,6 +1975,31 @@ export function createApp(
           if (!Number.isInteger(after) || after < 0) return json({ error: "after must be a seq: a whole number, 0 or more" }, 400);
           return sessionTranscriptStream(ws.id, after, sessionTranscript, sessionHost);
         }
+        // The tmux session's hooks (docs/SDD-coordinator-tmux.md §4.2): the
+        // settings file's curl posts claude's hook input here, with this
+        // workstream's coordinator token and nothing else (WRITE_ROUTES,
+        // `service`; checked again here so no other door lets one in). The
+        // answer is the hook's output. PreToolUse for a tool outside the
+        // session's own goes to the gate as a proposal and is denied in the
+        // session with the verdict, so nothing waits at a permission prompt.
+        if (seg.length === 4 && seg[2] === "session" && seg[3] === "hook" && req.method === "POST") {
+          if (callerOf(req)?.coordinatorOf !== ws.id) return json({ error: "this route takes only this workstream's coordinator token" }, 403);
+          if (!sessionHost) return notFound();
+          const input = (await req.json().catch(() => undefined)) as SessionHookInput | undefined;
+          if (!input || typeof input !== "object" || typeof input.hook_event_name !== "string") return json({ error: "send claude's hook input: an object with hook_event_name" }, 400);
+          if (input.hook_event_name === "PreToolUse") {
+            const tool = typeof input.tool_name === "string" ? input.tool_name.slice(0, 200) : "";
+            if (!tool) return json({ error: "PreToolUse needs tool_name" }, 400);
+            if (coordinatorToolAllowed(tool)) return json({});
+            if (!executor) return json(preToolUseDeny(`${tool} is not one of the coordinator session's tools, and this board has no policy gate`));
+            const r = await executor.execute({ kind: "session.tool", workstreamId: ws.id, tool: { name: tool, input: (JSON.stringify(input.tool_input ?? null) ?? "null").slice(0, 2000) } });
+            const reason = `Wissel's policy gate answered ${r.record.verdict} (${r.record.rule}).${r.record.verdict === "deny" ? "" : " The session runs only Wissel's tools all the same."}`;
+            console.log(`coordinator session ${ws.name}: ${tool} denied in the session: ${reason}`);
+            return json(preToolUseDeny(reason));
+          }
+          const out = await sessionHost.hook(ws.id, input);
+          return out.ok ? json(out.output) : json({ error: out.error }, 409);
+        }
         // Start, stop and restart (§4.4): policy.edit on the workstream
         // (WRITE_ROUTES). Each answers with the row as it is after.
         if (seg.length === 4 && seg[2] === "session" && (seg[3] === "start" || seg[3] === "stop" || seg[3] === "restart") && req.method === "POST") {
@@ -3683,6 +3709,22 @@ if (import.meta.main) {
   // stand-in `claude` on the PATH from a script, in a temp workspace
   // (docs/SDD-coordinator-session.md §6). Unset in real use.
   const scriptedSession = scriptedSessionDeps(process.env);
+  // The coordinator session's token (docs/SDD-coordinator-session.md §4.2)
+  // and, for the tmux host, the board its hooks post to
+  // (docs/SDD-coordinator-tmux.md §4.2): this server, on loopback when it
+  // listens there or everywhere. The session needs sign-in on, so without
+  // it no token is minted.
+  const hookHost = bind.hostname === "0.0.0.0" || bind.hostname === "::" ? "127.0.0.1" : bind.hostname.includes(":") ? `[${bind.hostname}]` : bind.hostname;
+  const sessionDeps: Partial<CoordinatorSessionDeps> = {
+    ...(signInMode === "tokens"
+      ? {
+          credentials: coordinatorCredentials(identity, process.env.WISSEL_PUBLIC_URL ?? `http://localhost:${port}`),
+          revokeCredentials: (workstreamId: string) => identity.revokeCoordinatorToken(workstreamId),
+        }
+      : {}),
+    tmux: { boardUrl: `http://${hookHost}:${port}` },
+    ...scriptedSession,
+  };
 
   Bun.serve({
     port,
@@ -3717,7 +3759,7 @@ if (import.meta.main) {
       audioDir,
       schedulesEnabled: true,
       ...scripted,
-      ...(scriptedSession ? { coordinatorSessionDeps: scriptedSession } : {}),
+      coordinatorSessionDeps: sessionDeps,
     }), identity, grants, async (principalId, handle) => {
       // Leavers stop and ask (src/services/leavers.ts).
       const out = await stopCardsOf(board, principalId, new Date());

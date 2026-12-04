@@ -44,10 +44,12 @@ export function withPermissions(inner: Fetch, opts: PermissionDoorOptions): Fetc
     // its one gated write (docs/SDD-coordinator-session.md §4.2).
     const coordinator = callerOf(req)?.coordinatorOf;
     if (coordinator) {
-      if (!coordinatorReaches(req.method, url.pathname, coordinator)) return deny("a coordinator's token reads the board and acts only through POST /workstreams/<its own>/actions");
+      if (!coordinatorReaches(req.method, url.pathname, coordinator)) return deny("a coordinator's token reads the board and acts only through POST /workstreams/<its own>/actions (and its session's hooks)");
       permitted.add(req);
       return inner(req);
     }
+    // A coordinator session's own route: its token, and nobody else's.
+    if (need.needs === "service") return deny(`${req.method} ${url.pathname} takes only this workstream's coordinator token`);
     // The owner holds everything: no place to look up, no grant to read.
     if (who === OWNER_PRINCIPAL_ID) {
       permitted.add(req);

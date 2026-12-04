@@ -34,7 +34,7 @@ import type { NewOwnerTask, OwnerTask } from "./owner-tasks.ts";
 import { nextRunAfter } from "../core/schedule-time.ts";
 import { authMode } from "./identity.ts";
 import { coordinatorHostOf, coordinatorModeOf, DEFAULT_DAILY_SPEND_USD, workstreamTimezone, type CoordinatorHostKind, type Workstream } from "./workstreams.ts";
-import { TmuxSessionHost, type SessionHookInput, type TmuxHostOptions } from "./coordinator-tmux.ts";
+import { TmuxSessionHost, type HookOutcome, type SessionHookInput, type TmuxHostOptions } from "./coordinator-tmux.ts";
 
 export type CoordinatorSessionState = "stopped" | "starting" | "live" | "idle" | "failed";
 
@@ -592,8 +592,8 @@ export class CoordinatorSessionHost {
   }
 
   /** One hook from a tmux session (docs/SDD-coordinator-tmux.md §4.2):
-   *  card 2's POST /workstreams/:id/session/hook calls this. */
-  hook(workstreamId: string, input: SessionHookInput): Promise<void> {
+   *  POST /workstreams/:id/session/hook calls this. */
+  hook(workstreamId: string, input: SessionHookInput): Promise<HookOutcome> {
     return this.tmux.hook(workstreamId, input);
   }
 
