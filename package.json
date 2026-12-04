@@ -51,6 +51,7 @@
     "eval:auto-archive-replay": "bun run eval/auto-archive-replay.eval.ts",
     "usage:report": "bun run scripts/usage-report.ts",
     "host:check": "bun run scripts/host-check.ts",
+    "coordinator:attach": "bun run scripts/coordinator-attach.ts",
     "models:refresh": "bun run scripts/models-refresh.ts",
     "eval:resume": "bun run eval/resume.eval.ts",
     "eval:review-grants": "bun run eval/review-grants.eval.ts",
