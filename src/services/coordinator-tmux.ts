@@ -22,6 +22,9 @@
 // - Board start: reconnect() adopts every session has-session finds.
 // - Board shutdown leaves the sessions running. Stop sends /exit, waits,
 //   then kill-session.
+// - The transcript (§4.4, card 4): a TranscriptTail per live session reads
+//   claude's session JSONL into the transcript store, and its usage into
+//   spendTodayUsd and contextTokens; the spend cap stops the session.
 //
 // CLI version (§9). NOT YET CHECKED on the real CLI: see the checklist in
 // scripts/spike-coordinator-tmux.ts. The stand-in's interactive mode
@@ -36,7 +39,8 @@ import type { Harness } from "../core/types.ts";
 import { harnessLimitOf } from "../core/harness-limit.ts";
 import type { NewOwnerTask } from "./owner-tasks.ts";
 import type { NewTranscriptEntry } from "./coordinator-transcript.ts";
-import { COORDINATOR_ALLOWED_TOOLS, CRASH_BACKOFF_MS, MCP_CONFIG_FILE, MCP_SERVER_PATH, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
+import { TranscriptTail, type TailUsage, type WisselInput } from "./coordinator-transcript-tail.ts";
+import { COORDINATOR_ALLOWED_TOOLS, CRASH_BACKOFF_MS, EVENTS_HEADER, MCP_CONFIG_FILE, MCP_SERVER_PATH, NOTE_TOOL, OWNER_MESSAGE_HEADER, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
 import type { Workstream } from "./workstreams.ts";
 
 /** Wissel's own tmux server: never the owner's default socket. */
@@ -274,6 +278,8 @@ export interface TmuxHostOptions extends TmuxOptions {
   /** The settings JSON passed with --settings, instead of the hooks
    *  boardUrl gives. Tests use it. */
   hooksSettings?: (ws: Workstream, folder: string) => Record<string, unknown>;
+  /** The transcript tailer's poll (§4.4). Default TAIL_POLL_MS. */
+  tailPollMs?: number;
 }
 
 /** What the tmux host borrows from CoordinatorSessionHost. */
@@ -287,6 +293,10 @@ export interface TmuxHostContext {
   refuseUntrusted(ws: Workstream, folder: string, harness: Harness): Promise<StartOutcome>;
   /** CoordinatorSessionHost.start: every check again, then launch(). */
   start(workstreamId: string): Promise<StartOutcome>;
+  /** Today's spend has reached the workstream's cap (§4.6 of the session SDD). */
+  capReached(workstreamId: string): boolean;
+  /** Stops the session for the day, as the stream host does at the cap. */
+  stopForCap(workstreamId: string): Promise<void>;
   clock(): Date;
   log(line: string): void;
 }
@@ -303,6 +313,32 @@ interface TmuxLive {
   waiter?: { cancel: () => void };
   poll?: ReturnType<typeof setInterval>;
   checking?: Promise<void>;
+  /** Reads claude's session JSONL into the transcript (§4.4). */
+  tail?: TranscriptTail;
+  /** Texts Wissel pasted (and the first turn) not yet seen in the JSONL:
+   *  their user lines are not the owner's (wisselInput). */
+  pasted: string[];
+}
+
+/** How many pasted texts are remembered for the tailer. */
+const PASTED_MEMORY = 20;
+const squash = (t: string) => t.replace(/\s+/g, " ").trim();
+
+/** What a user line is, when it is Wissel's own input (else the owner typed
+ *  it in the terminal: undefined). The first turn goes on the command line
+ *  and nothing records it, so it is an `event`. Everything else Wissel
+ *  pastes came through sendOwnerMessage, sendEvent or sendTurn, which
+ *  record it (as `owner` or `event`) when it is sent: "recorded", so the
+ *  chat shows it once. Texts this board pasted are matched (and forgotten)
+ *  one by one; after a board restart, which forgets them, the first turn
+ *  and the headers Wissel's turns start with tell. */
+export function wisselInput(pasted: string[], text: string): WisselInput | undefined {
+  const t = squash(text);
+  const i = pasted.findIndex((p) => squash(p) === t);
+  if (i >= 0) pasted.splice(i, 1);
+  if (t === FIRST_TURN) return "event";
+  if (i >= 0 || t.startsWith(squash(EVENTS_HEADER)) || t.startsWith(squash(OWNER_MESSAGE_HEADER))) return "recorded";
+  return undefined;
 }
 
 export class TmuxSessionHost {
@@ -333,6 +369,11 @@ export class TmuxSessionHost {
 
   state(workstreamId: string): CoordinatorSessionRow {
     return this.ctx.row(workstreamId);
+  }
+
+  /** Drops the waiting input (the spend cap stopped the session). */
+  dropQueue(workstreamId: string): void {
+    this.queues.delete(workstreamId);
   }
 
   /** Queues `text` without starting anything. */
@@ -457,10 +498,54 @@ export class TmuxSessionHost {
   }
 
   private adopt(ws: Workstream, harness: Harness, folder: string, name: string, resumed: boolean): TmuxLive {
-    const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false };
+    const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false, pasted: resumed ? [] : [FIRST_TURN] };
     this.live.set(ws.id, live);
     this.watch(ws.id, live);
+    this.follow(ws.id, live);
     return live;
+  }
+
+  /** Starts the transcript tailer (§4.4) on the row's transcriptPath. */
+  private follow(workstreamId: string, live: TmuxLive): void {
+    live.tail = new TranscriptTail({
+      position: () => {
+        const r = this.ctx.row(workstreamId);
+        return { path: r.transcriptPath, offset: r.transcriptOffset };
+      },
+      setOffset: (offset) => {
+        if (this.ctx.row(workstreamId).transcriptOffset !== offset) this.ctx.setRow(workstreamId, { transcriptOffset: offset });
+      },
+      record: (entry) => this.ctx.record(workstreamId, entry),
+      wisselInput: (text) => wisselInput(live.pasted, text),
+      onUsage: (u) => this.onUsage(workstreamId, live, u),
+      onToolUse: (name, input) => {
+        const text = (input as { text?: unknown } | undefined)?.text;
+        if (name === NOTE_TOOL && typeof text === "string" && text.trim()) this.ctx.deps.onNote?.(workstreamId, text.trim().slice(0, 2000));
+      },
+      ...(this.opts.tailPollMs !== undefined ? { pollMs: this.opts.tailPollMs } : {}),
+      log: (l) => this.ctx.log(`coordinator session ${live.ws.name}: ${l}`),
+    });
+    live.tail.start();
+  }
+
+  /** The transcript's last lines, then no more reading. */
+  private async endTail(live: TmuxLive): Promise<void> {
+    const tail = live.tail;
+    live.tail = undefined;
+    if (!tail) return;
+    tail.stop();
+    try {
+      await tail.read();
+    } catch (err) {
+      this.ctx.log(`coordinator session ${live.ws.name}: the last transcript read failed: ${(err as Error).message}`);
+    }
+  }
+
+  /** An assistant message's usage: spend and context, and the cap. */
+  private onUsage(workstreamId: string, live: TmuxLive, u: TailUsage): void {
+    const row = this.ctx.row(workstreamId);
+    this.ctx.setRow(workstreamId, { contextTokens: u.contextTokens, ...(u.spentUsd > 0 ? { spendTodayUsd: row.spendTodayUsd + u.spentUsd } : {}) });
+    if (u.spentUsd > 0 && !live.stopping && this.live.get(workstreamId) === live && this.ctx.capReached(workstreamId)) void this.ctx.stopForCap(workstreamId);
   }
 
   /** The pane-died hook (a wait-for channel) and the poll. */
@@ -518,6 +603,7 @@ export class TmuxSessionHost {
 
   private async onDead(workstreamId: string, live: TmuxLive, status: number | undefined, paneText: string): Promise<void> {
     this.unwatch(live);
+    await this.endTail(live);
     if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
     this.revoke(live);
     const { ws, harness, folder } = live;
@@ -576,11 +662,14 @@ export class TmuxSessionHost {
           this.ctx.record(workstreamId, { kind: "system", text: error });
           return { ok: false, error };
         }
+        const path = typeof input.transcript_path === "string" && input.transcript_path ? input.transcript_path : undefined;
         this.ctx.setRow(workstreamId, {
           ...(sessionId ? { sessionId } : {}),
-          ...(typeof input.transcript_path === "string" && input.transcript_path ? { transcriptPath: input.transcript_path } : {}),
+          // Another file than the row's guess is read from its start.
+          ...(path ? { transcriptPath: path, ...(path !== row.transcriptPath ? { transcriptOffset: 0 } : {}) } : {}),
           ...(live.resumed && row.state === "starting" ? { state: "live" as const, busy: false } : {}),
         });
+        void live.tail?.read();
         break;
       }
       case "UserPromptSubmit":
@@ -589,6 +678,9 @@ export class TmuxSessionHost {
       case "Stop":
         this.crashes.delete(workstreamId);
         this.ctx.setRow(workstreamId, { busy: false, state: "live", lastTurnAt: this.ctx.clock().toISOString() });
+        // The turn's lines (and its usage, for the cap) before more input.
+        await live.tail?.read();
+        if (live.stopping || this.live.get(workstreamId) !== live) return ok;
         break;
       default:
         return ok;
@@ -608,7 +700,11 @@ export class TmuxSessionHost {
     if (q.length === 0) return;
     const text = q.splice(0).join("\n\n");
     this.ctx.setRow(workstreamId, { busy: true });
+    live.pasted.push(text);
+    if (live.pasted.length > PASTED_MEMORY) live.pasted.shift();
     if (!(await this.tmux.pasteAndSubmit(live.name, text))) {
+      const i = live.pasted.lastIndexOf(text);
+      if (i >= 0) live.pasted.splice(i, 1);
       this.queues.set(workstreamId, [text, ...(this.queues.get(workstreamId) ?? [])]);
       this.ctx.setRow(workstreamId, { busy: false });
       this.ctx.log(`coordinator session ${live.ws.name}: the paste into ${live.name} failed; the input waits`);
@@ -643,6 +739,7 @@ export class TmuxSessionHost {
       if (pane) await this.tmux.killSession(name);
     }
     if (live) {
+      await this.endTail(live);
       this.revoke(live);
       if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
     } else if (name) this.ctx.deps.revokeCredentials?.(workstreamId);
@@ -654,7 +751,11 @@ export class TmuxSessionHost {
   shutdown(): void {
     for (const t of this.retryTimers.values()) clearTimeout(t);
     this.retryTimers.clear();
-    for (const live of this.live.values()) this.unwatch(live);
+    for (const live of this.live.values()) {
+      this.unwatch(live);
+      live.tail?.stop();
+      live.tail = undefined;
+    }
     this.live.clear();
   }
 }

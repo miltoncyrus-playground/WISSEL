@@ -49,6 +49,9 @@ export interface InteractiveScript {
   remoteControl?: "ok" | "refuse" | "silent";
   untrusted?: boolean;
   crashOnStart?: boolean;
+  /** The model the session JSONL's assistant lines name. Default "stand-in"
+   *  (no price, so no spend). */
+  model?: string;
   turns?: InteractiveTurn[];
 }
 
@@ -144,7 +147,7 @@ export async function runInteractive(argv: string[], script: InteractiveScript, 
     if (turn.toolCall) {
       const denial = runHook("PreToolUse", { tool_name: turn.toolCall.name, tool_input: turn.toolCall.input }, turn.toolCall.name);
       const id = `toolu_${n}`;
-      entry({ type: "assistant", message: { id: `msg_${n}_tool`, role: "assistant", model: "stand-in", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
+      entry({ type: "assistant", message: { id: `msg_${n}_tool`, role: "assistant", model: script.model ?? "stand-in", content: [{ type: "tool_use", id, name: turn.toolCall.name, input: turn.toolCall.input }] } });
       if (denial) {
         // Denied by a hook: the tool doesn't run, the model sees the reason.
         log({ event: "tool-denied", tool: turn.toolCall.name, reason: denial.denied });
@@ -158,7 +161,7 @@ export async function runInteractive(argv: string[], script: InteractiveScript, 
     }
     const reply = turn.text ?? `reply ${n}: ${text.replace(/\s+/g, " ").slice(0, 80)}`;
     totalCost += turn.costUsd ?? 0.01;
-    entry({ type: "assistant", message: { id: `msg_${n}`, role: "assistant", model: "stand-in", content: [{ type: "text", text: reply }], usage: { input_tokens: turn.inputTokens ?? 1000 * n, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: turn.outputTokens ?? 50 } } });
+    entry({ type: "assistant", message: { id: `msg_${n}`, role: "assistant", model: script.model ?? "stand-in", content: [{ type: "text", text: reply }], usage: { input_tokens: turn.inputTokens ?? 1000 * n, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: turn.outputTokens ?? 50 } } });
     say(`● ${reply}`);
     runHook("Stop", { stop_hook_active: false });
     prompt();

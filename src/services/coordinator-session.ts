@@ -510,6 +510,18 @@ export class CoordinatorSessionHost {
       briefing: (ws) => this.briefing(ws),
       refuseUntrusted: (ws, folder, harness) => this.refuseUntrusted(ws, folder, harness),
       start: (id) => this.start(id),
+      capReached: (id) => {
+        const ws = this.deps.workstreams.get(id);
+        return ws !== undefined && this.overCap(this.row(id), ws);
+      },
+      stopForCap: async (id) => {
+        const ws = this.deps.workstreams.get(id);
+        if (ws)
+          await this.stopForCap(id, ws, async () => {
+            this.tmux.dropQueue(id);
+            await this.tmux.stop(id);
+          });
+      },
       clock: () => this.clock(),
       log: (l) => this.log(l),
     });
@@ -831,15 +843,14 @@ export class CoordinatorSessionHost {
   /** The spend cap is reached (§4.6): the session stops for the day, its
    *  waiting input is dropped (the inbox's handlers have it as code, and
    *  decision cards take over), and an owner task says so. */
-  private async stopForCap(workstreamId: string, ws: Workstream, live: Live): Promise<void> {
+  private async stopForCap(workstreamId: string, ws: Workstream, end: () => Promise<void>): Promise<void> {
     const cap = this.capOf(ws);
     const spent = this.row(workstreamId).spendTodayUsd;
     this.queues.delete(workstreamId);
     const batch = this.eventBatches.get(workstreamId);
     if (batch) clearTimeout(batch.timer);
     this.eventBatches.delete(workstreamId);
-    await this.endProcess(workstreamId, live, "stop");
-    this.revokeToken(live);
+    await end();
     const lastError = `stopped for the day: today's spend $${spent.toFixed(2)} reached the cap of $${cap.toFixed(2)}; decision cards run until UTC midnight`;
     this.setRow(workstreamId, { state: "stopped", capDay: utcDay(this.clock()), lastError });
     this.log(`coordinator session ${ws.name}: ${lastError}`);
@@ -1099,7 +1110,10 @@ export class CoordinatorSessionHost {
     // §4.6: the cap reached stops it for the day; cards take over.
     const ws = this.deps.workstreams.get(workstreamId);
     if (ws && this.overCap(row, ws)) {
-      void this.stopForCap(workstreamId, ws, live);
+      void this.stopForCap(workstreamId, ws, async () => {
+        await this.endProcess(workstreamId, live, "stop");
+        this.revokeToken(live);
+      });
       return;
     }
     // §4.1: past 70% of the model's window, a fresh start. Input waiting
