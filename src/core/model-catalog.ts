@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import Anthropic from "@anthropic-ai/sdk";
 import { runViaBun, type CommandRunner } from "../executors/claude-cli.ts";
+import { MODEL_PRICING } from "../executors/anthropic-api.ts";
 import type { Harness, HarnessTool } from "./types.ts";
 
 /**
@@ -134,6 +135,46 @@ export function toolForExecutor(executor: string): HarnessTool | undefined {
     default:
       return undefined;
   }
+}
+
+/** Token counts as a claude message's `usage` gives them. */
+export interface MessageUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  /** The cache writes by TTL, when claude splits them. */
+  cache_creation?: { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number };
+}
+
+/** Cache reads cost a tenth of input; writes 1.25x (5 minute TTL) or 2x
+ *  (1 hour), as the API prices them. */
+const CACHE_READ_RATE = 0.1;
+const CACHE_WRITE_5M_RATE = 1.25;
+const CACHE_WRITE_1H_RATE = 2;
+
+/** `claude-opus-5-5-20261001` and `claude-opus-5-5[1m]` price as
+ *  `claude-opus-5-5`. */
+export function pricingModelId(model: string): string {
+  return model.trim().replace(/\[[^\]]*\]$/, "").replace(/-\d{8}$/, "");
+}
+
+/**
+ * What one message's usage cost in USD, at `MODEL_PRICING`'s rates
+ * (src/executors/anthropic-api.ts), or undefined for a model it has no
+ * price for: an unknown model costs nothing rather than a guess. The
+ * coordinator session's tmux host prices claude's transcript with this
+ * (docs/SDD-coordinator-tmux.md §4.4).
+ */
+export function usageCostUsd(model: string, usage: MessageUsage): number | undefined {
+  const p = MODEL_PRICING[pricingModelId(model)];
+  if (!p) return undefined;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const split = usage.cache_creation;
+  const write1h = num(split?.ephemeral_1h_input_tokens);
+  const write5m = split ? num(split.ephemeral_5m_input_tokens) : num(usage.cache_creation_input_tokens);
+  const inputUnits = num(usage.input_tokens) + CACHE_READ_RATE * num(usage.cache_read_input_tokens) + CACHE_WRITE_5M_RATE * write5m + CACHE_WRITE_1H_RATE * write1h;
+  return (inputUnits * p.input + num(usage.output_tokens) * p.output) / 1_000_000;
 }
 
 /** The checked-in model list for `tool`. anthropic-api shares the

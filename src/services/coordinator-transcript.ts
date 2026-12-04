@@ -12,11 +12,12 @@
 import type { Database } from "bun:sqlite";
 import { EventEmitter } from "node:events";
 
-export const TRANSCRIPT_KINDS = ["event", "owner", "assistant", "tool-call", "tool-result", "gate", "system", "result"] as const;
+export const TRANSCRIPT_KINDS = ["event", "owner", "assistant", "tool-call", "tool-result", "gate", "system", "result", "terminal"] as const;
 export type TranscriptKind = (typeof TRANSCRIPT_KINDS)[number];
 
 /** §3. `result` (a turn's end, with its cost and usage) is the card's
- *  "final result" entry. */
+ *  "final result" entry. `terminal` (docs/SDD-coordinator-tmux.md §3):
+ *  someone attached to or detached from a tmux session (who, from where). */
 export interface TranscriptEntry {
   /** Per workstream, increasing from 1. */
   seq: number;

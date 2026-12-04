@@ -165,7 +165,7 @@ export interface SessionRow {
   briefedAt?: string;
 }
 
-export type TranscriptKind = "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result";
+export type TranscriptKind = "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result" | "terminal";
 
 export interface TranscriptEntry {
   seq: number;
@@ -318,6 +318,8 @@ export function chatItems(entries: TranscriptEntry[]): ChatItem[] {
         out.push({ kind: e.kind, seq: e.seq, at: e.at, text: e.text });
         break;
       case "system":
+      case "terminal":
+        // Someone attaching or detaching shows as a system line.
         out.push({ kind: "system", seq: e.seq, at: e.at, text: e.text });
         break;
       case "tool-call": {
