@@ -55,7 +55,8 @@ import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
 import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction } from "../services/executor.ts";
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
 import { coordinatorCredentials, CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, TICK_MS as COORDINATOR_TICK_MS, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
-import { coordinatorToolAllowed, preToolUseDeny, type SessionHookInput } from "../services/coordinator-tmux.ts";
+import { attachCommand, coordinatorToolAllowed, preToolUseDeny, tmuxSessionName, Tmux, type SessionHookInput } from "../services/coordinator-tmux.ts";
+import { TerminalBridge, terminalSockets, type TerminalSocketData } from "../services/terminal-bridge.ts";
 import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
@@ -1606,7 +1607,10 @@ export function createApp(
     onShutdown(() => scheduleRunner.stop());
   }
 
-  return async function fetch(req: Request, server?: ServerLike): Promise<Response> {
+  // The session host rides along on the fetch handler, so the server's
+  // websocket (the browser terminal, docs/SDD-coordinator-tmux.md §4.7)
+  // reaches the same sessions and transcript.
+  return Object.assign(async function fetch(req: Request, server?: ServerLike): Promise<Response> {
     // Guarantees no request ever observes a crash-orphaned "running"
     // task before this boot's one-time reconciliation has actually run
     // — explicit sequencing, not a timing assumption. Near-instant in
@@ -1966,7 +1970,11 @@ export function createApp(
         if (seg.length === 3 && seg[2] === "session" && req.method === "GET") {
           if (!sessionHost) return notFound();
           // `judgment`: which one runs now, and why cards when they do (§4.6).
-          return json({ row: sessionHost.row(ws.id), entries: sessionTranscript?.last(ws.id, TRANSCRIPT_PAGE) ?? [], judgment: sessionHost.judgment(ws.id) });
+          // `attach`: for the tmux host, the line that attaches a terminal
+          // to it (docs/SDD-coordinator-tmux.md §4.5).
+          const row = sessionHost.row(ws.id);
+          const tmuxName = row.host === "tmux" && row.tmuxSession ? row.tmuxSession : coordinatorHostOf(ws) === "tmux" ? tmuxSessionName(ws.id) : undefined;
+          return json({ row, entries: sessionTranscript?.last(ws.id, TRANSCRIPT_PAGE) ?? [], judgment: sessionHost.judgment(ws.id), ...(tmuxName ? { attach: attachCommand(tmuxName, sessionHost.tmux.tmux.socket) } : {}) });
         }
         if (seg.length === 4 && seg[2] === "session" && seg[3] === "stream" && req.method === "GET") {
           if (!sessionHost || !sessionTranscript) return notFound();
@@ -3351,7 +3359,7 @@ export function createApp(
       const status = message.startsWith("task not found") ? 404 : 400;
       return json({ error: message }, status);
     }
-  };
+  }, { sessionHost });
 }
 
 function json(value: unknown, status = 200): Response {
@@ -3735,10 +3743,7 @@ if (import.meta.main) {
     ...scriptedSession,
   };
 
-  Bun.serve({
-    port,
-    hostname: bind.hostname,
-    fetch: withSignIn(withAuthorizationRecords(withPermissions(withIdentityRoutes(createApp(board, registry, telemetry, {
+  const app = createApp(board, registry, telemetry, {
       authorization: { log: authorizationLog, principalFor, policy, permitted: wasPermitted },
       // With sign-in on, each card run gets an agent principal and a
       // token that reaches only its card (§4.8). Without sign-in nothing
@@ -3769,13 +3774,46 @@ if (import.meta.main) {
       schedulesEnabled: true,
       ...scripted,
       coordinatorSessionDeps: sessionDeps,
-    }), identity, grants, async (principalId, handle) => {
+    });
+  const sessionHostForTerminal = app.sessionHost;
+  // The browser terminal (docs/SDD-coordinator-tmux.md §4.7): its own door,
+  // in front of the sign-in one, since its token comes in the first
+  // websocket message rather than on the request.
+  const terminals = terminalSockets({
+    mode: signInMode,
+    identity,
+    grants,
+    log: authorizationLog,
+    policy,
+    ...(process.env.WISSEL_PUBLIC_URL ? { publicUrl: process.env.WISSEL_PUBLIC_URL } : {}),
+    bridge: new TerminalBridge(sessionHostForTerminal?.tmux.tmux ?? new Tmux()),
+    sessions: {
+      exists: (id) => placeWorkstreams.get(id) !== undefined,
+      sessionName: (id) => {
+        const row = sessionHostForTerminal?.row(id);
+        return row?.host === "tmux" ? row.tmuxSession : undefined;
+      },
+      record: (id, entry) => sessionHostForTerminal?.record(id, entry),
+    },
+  });
+  const stack = withSignIn(withAuthorizationRecords(withPermissions(withIdentityRoutes(app, identity, grants, async (principalId, handle) => {
       // Leavers stop and ask (src/services/leavers.ts).
       const out = await stopCardsOf(board, principalId, new Date());
       const task = leaverTask(handle, out);
       if (task) await new OwnerTaskStore(board.db, board).create({ ...task, blocks: [] });
       return task ? `${out.held.length} held, ${out.running.length} still running; an owner task lists them` : undefined;
-    }), { grants, placeOf }), authorizationLog, { principalFor, policy, onCardCreated: (id, principalId) => board.attribute(id, principalId) }), { mode: signInMode, identity, secure: (process.env.WISSEL_PUBLIC_URL ?? "").startsWith("https://") }),
+    }), { grants, placeOf }), authorizationLog, { principalFor, policy, onCardCreated: (id, principalId) => board.attribute(id, principalId) }), { mode: signInMode, identity, secure: (process.env.WISSEL_PUBLIC_URL ?? "").startsWith("https://") });
+
+  Bun.serve<TerminalSocketData>({
+    port,
+    hostname: bind.hostname,
+    fetch: (req, server) => {
+      const t = terminals.handle(req, server);
+      if (t === "upgraded") return undefined;
+      return t ?? stack(req);
+    },
+    // The one websocket: GET /workstreams/:id/session/terminal.
+    websocket: terminals.websocket,
   });
   if (signInMode === "tokens") {
     console.log("sign-in: on (WISSEL_AUTH=tokens); every request needs a session or an API token");
