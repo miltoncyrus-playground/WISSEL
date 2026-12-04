@@ -75,10 +75,16 @@ export interface Workstream {
 
 export const COORDINATOR_MODES = ["session", "cards"] as const;
 export type CoordinatorMode = (typeof COORDINATOR_MODES)[number];
+/** Where the session runs (docs/SDD-coordinator-tmux.md §3, §4.1): the
+ *  headless stream-json process, or the interactive claude in tmux. */
+export const COORDINATOR_HOSTS = ["stream", "tmux"] as const;
+export type CoordinatorHostKind = (typeof COORDINATOR_HOSTS)[number];
 export interface WorkstreamCoordinator {
   mode: CoordinatorMode;
   /** The session's daily spend cap in USD (default 5, reset at UTC midnight). */
   dailySpendUsd?: number;
+  /** Unset is "stream". */
+  host?: CoordinatorHostKind;
 }
 /** The cap when the workstream sets none (§4.6). */
 export const DEFAULT_DAILY_SPEND_USD = 5;
@@ -87,6 +93,8 @@ export const MAX_DAILY_SPEND_USD = 1000;
 
 /** The workstream's coordinator mode: "cards" unless set to "session". */
 export const coordinatorModeOf = (ws: Pick<Workstream, "coordinator">): CoordinatorMode => (ws.coordinator?.mode === "session" ? "session" : "cards");
+/** The workstream's session host: "stream" unless set to "tmux". */
+export const coordinatorHostOf = (ws: Pick<Workstream, "coordinator">): CoordinatorHostKind => (ws.coordinator?.host === "tmux" ? "tmux" : "stream");
 
 /** The workstream's timezone, for its daily clock (the session's 04:00
  *  fresh start): its quiet hours', else its first digest's, else UTC. */
@@ -221,11 +229,15 @@ export function workstreamCheck(v: unknown, projectExists: (id: string) => boole
   }
   if (w.coordinator !== undefined) {
     const c = w.coordinator as Record<string, unknown> | null;
-    const shape = `coordinator must be { mode: "session" or "cards", dailySpendUsd?: a number above 0, at most ${MAX_DAILY_SPEND_USD} }`;
-    if (!c || typeof c !== "object" || Array.isArray(c) || Object.keys(c).some((k) => k !== "mode" && k !== "dailySpendUsd")) return { ok: false, error: shape };
-    if (typeof c.mode !== "string" || !(COORDINATOR_MODES as readonly string[]).includes(c.mode)) return { ok: false, error: shape };
+    const shape = `coordinator must be { mode: "session" or "cards"${partial ? " (optional in a PATCH)" : ""}, dailySpendUsd?: a number above 0, at most ${MAX_DAILY_SPEND_USD}, host?: "stream" or "tmux" }`;
+    if (!c || typeof c !== "object" || Array.isArray(c) || Object.keys(c).some((k) => k !== "mode" && k !== "dailySpendUsd" && k !== "host")) return { ok: false, error: shape };
+    // A PATCH may change the host or the cap alone; the store keeps the rest.
+    if ((c.mode !== undefined || !partial) && (typeof c.mode !== "string" || !(COORDINATOR_MODES as readonly string[]).includes(c.mode))) return { ok: false, error: shape };
+    if (partial && c.mode === undefined && c.dailySpendUsd === undefined && c.host === undefined) return { ok: false, error: shape };
     if (c.dailySpendUsd !== undefined && (typeof c.dailySpendUsd !== "number" || !Number.isFinite(c.dailySpendUsd) || c.dailySpendUsd <= 0 || c.dailySpendUsd > MAX_DAILY_SPEND_USD)) return { ok: false, error: shape };
-    out.coordinator = { mode: c.mode as CoordinatorMode, ...(c.dailySpendUsd !== undefined ? { dailySpendUsd: c.dailySpendUsd as number } : {}) };
+    if (c.host !== undefined && (typeof c.host !== "string" || !(COORDINATOR_HOSTS as readonly string[]).includes(c.host))) return { ok: false, error: shape };
+    // Without a mode (a PATCH only), the type's mode is filled in by update().
+    out.coordinator = { ...(c.mode !== undefined ? { mode: c.mode as CoordinatorMode } : {}), ...(c.dailySpendUsd !== undefined ? { dailySpendUsd: c.dailySpendUsd as number } : {}), ...(c.host !== undefined ? { host: c.host as CoordinatorHostKind } : {}) } as WorkstreamCoordinator;
   }
   return { ok: true, input: out };
 }
@@ -289,8 +301,9 @@ export class WorkstreamStore {
       if (clash) return { ok: false, status: 409, error: clash };
     }
     const next: Workstream = { ...ws, ...patch };
-    // {coordinator: {mode}} keeps a cap already set.
-    if (patch.coordinator && patch.coordinator.dailySpendUsd === undefined && ws.coordinator?.dailySpendUsd !== undefined) next.coordinator = { ...patch.coordinator, dailySpendUsd: ws.coordinator.dailySpendUsd };
+    // {coordinator: {mode}} keeps a cap and a host already set, and
+    // {coordinator: {host}} the mode (cards when none was set).
+    if (patch.coordinator) next.coordinator = { ...ws.coordinator, ...patch.coordinator, mode: patch.coordinator.mode ?? ws.coordinator?.mode ?? "cards" };
     this.db.run("UPDATE workstreams SET body = ? WHERE id = ?", [JSON.stringify(bodyOf(next)), id]);
     return { ok: true, workstream: next };
   }

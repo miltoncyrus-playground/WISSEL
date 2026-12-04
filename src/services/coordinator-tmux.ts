@@ -1,0 +1,606 @@
+// The tmux host (docs/SDD-coordinator-tmux.md §4.1, card 1). The
+// coordinator session as the full interactive `claude`, in a detached tmux
+// session on Wissel's own tmux server (`tmux -L wissel`), one per
+// workstream. You attach to it with `tmux -L wissel attach -t <name>`.
+//
+// CoordinatorSessionHost (coordinator-session.ts) keeps everything the two
+// hosts share: the row and its store, the checks before a start (mode,
+// sign-in, cap, harness, trust), the briefing, the token, the transcript
+// and the owner tasks. It hands a workstream whose `coordinator.host` is
+// "tmux" to this host for the process itself: start, send, stop, restart,
+// state, and the hooks that say when a turn starts and ends.
+//
+// Lifecycle (§4.1):
+// - starting -> live on the first Stop hook (hook(), which card 2's
+//   POST /workstreams/:id/session/hook calls); a resumed session, which has
+//   no first turn to answer, goes live on its SessionStart.
+// - No idle exit: an idle interactive session costs nothing.
+// - A dead pane (the pane-died hook, plus a poll of #{pane_dead}) is a
+//   crash: the same 1, 5, 15 minute backoff as the stream host, then
+//   `failed` with an owner task. A restart runs `claude --resume` in a
+//   fresh pane.
+// - Board start: reconnect() adopts every session has-session finds.
+// - Board shutdown leaves the sessions running. Stop sends /exit, waits,
+//   then kill-session.
+//
+// CLI version (§9). NOT YET CHECKED on the real CLI: see the checklist in
+// scripts/spike-coordinator-tmux.ts. The stand-in's interactive mode
+// (test/fixtures/claude-stream/interactive.ts) pins what this host relies
+// on until then.
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Harness } from "../core/types.ts";
+import { harnessLimitOf } from "../core/harness-limit.ts";
+import type { NewOwnerTask } from "./owner-tasks.ts";
+import type { NewTranscriptEntry } from "./coordinator-transcript.ts";
+import { COORDINATOR_ALLOWED_TOOLS, CRASH_BACKOFF_MS, MCP_CONFIG_FILE, MCP_SERVER_PATH, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
+import type { Workstream } from "./workstreams.ts";
+
+/** Wissel's own tmux server: never the owner's default socket. */
+export const TMUX_SOCKET = "wissel";
+/** The systemd scope the server runs in, outside wissel.service's cgroup. */
+export const TMUX_SCOPE_UNIT = "wissel-tmux";
+/** How often a live pane is checked, the backstop to the pane-died hook. */
+export const PANE_POLL_MS = 30_000;
+/** How long Stop waits for /exit before kill-session. */
+export const EXIT_WAIT_MS = 10_000;
+export const TMUX_WIDTH = 200;
+export const TMUX_HEIGHT = 50;
+/** The briefing, in the workspace, for --append-system-prompt-file. */
+export const BRIEFING_FILE = "briefing.md";
+/** The per-session settings file with the hooks (card 2 fills them). */
+export const HOOKS_FILE = "wissel-hooks.json";
+/** The first turn of a fresh session (§4.1). */
+export const FIRST_TURN = "Read the briefing and say you are ready.";
+
+/** The tmux session's name: "wissel-coord-<first 8 of workstreamId>". */
+export const tmuxSessionName = (workstreamId: string): string => `wissel-coord-${workstreamId.slice(0, 8)}`;
+
+/** Where claude keeps a session's JSONL: <config dir>/projects/<cwd with
+ *  every non-alphanumeric as "-">/<sessionId>.jsonl. The SessionStart hook
+ *  gives the real path and replaces this guess. */
+export function claudeTranscriptPath(cwd: string, sessionId: string, env: Record<string, string | undefined> = {}, home = homedir()): string {
+  return join(env.CLAUDE_CONFIG_DIR ?? join(home, ".claude"), "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
+}
+
+// ---------------------------------------------------------------------------
+// tmux itself.
+
+export interface TmuxResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface TmuxOptions {
+  /** The -L socket. Default TMUX_SOCKET; tests use wissel-test-<random>. */
+  socket?: string;
+  /** The tmux binary. Default "tmux". */
+  binary?: string;
+  /** The server's config file (-f). Default /dev/null, so the owner's
+   *  ~/.tmux.conf (plugins, hooks, a different shell) stays out. */
+  configFile?: string;
+  /** Start the server with `systemd-run --user --scope` so it lives outside
+   *  the service's cgroup. Default: when systemd-run is on PATH and a user
+   *  session bus is there. Tests set false. */
+  systemdScope?: boolean;
+  log?: (line: string) => void;
+}
+
+/** One tmux server, by its socket. Every call is `tmux -L <socket> ...`. */
+export class Tmux {
+  readonly socket: string;
+  private readonly binary: string;
+  private readonly configFile: string;
+  private readonly scope: boolean;
+  private readonly log: (line: string) => void;
+
+  constructor(opts: TmuxOptions = {}) {
+    this.socket = opts.socket ?? TMUX_SOCKET;
+    this.binary = opts.binary ?? "tmux";
+    this.configFile = opts.configFile ?? "/dev/null";
+    this.scope = opts.systemdScope ?? (process.platform === "linux" && Bun.which("systemd-run") !== null && Boolean(process.env.XDG_RUNTIME_DIR || process.env.DBUS_SESSION_BUS_ADDRESS));
+    this.log = opts.log ?? ((l) => console.log(l));
+  }
+
+  /** Whether tmux is installed at all. */
+  static available(binary = "tmux"): boolean {
+    return Bun.which(binary) !== null;
+  }
+
+  private env(): Record<string, string> {
+    // A board running inside the owner's tmux must not talk to that one.
+    const { TMUX: _t, TMUX_PANE: _p, ...rest } = process.env;
+    return rest as Record<string, string>;
+  }
+
+  /** argv up to the tmux command. */
+  base(): string[] {
+    return [this.binary, "-L", this.socket, "-f", this.configFile];
+  }
+
+  async run(args: string[], stdin?: string, prefix: string[] = []): Promise<TmuxResult> {
+    const proc = Bun.spawn([...prefix, ...this.base(), ...args], { env: this.env(), stdin: stdin !== undefined ? new Blob([stdin]) : "ignore", stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { code, stdout, stderr };
+  }
+
+  /** The server answers (it exits with its last session). */
+  async serverRunning(): Promise<boolean> {
+    return (await this.run(["list-sessions"])).code === 0;
+  }
+
+  async hasSession(name: string): Promise<boolean> {
+    return (await this.run(["has-session", "-t", `=${name}`])).code === 0;
+  }
+
+  /**
+   * Runs `args` (a new-session) on the server, starting the server first
+   * if need be. A server this starts runs in its own systemd scope when
+   * systemd is there, since wissel.service's KillMode would kill it on
+   * every restart otherwise. A refused scope falls back to a plain start.
+   */
+  async startSession(args: string[]): Promise<TmuxResult> {
+    if (this.scope && !(await this.serverRunning())) {
+      const r = await this.run(args, undefined, ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", `${TMUX_SCOPE_UNIT}-${this.socket}`]);
+      if (r.code === 0) return r;
+      this.log(`coordinator tmux: systemd-run refused (${(r.stderr || r.stdout).trim().split("\n").pop()}); starting the tmux server without its own scope`);
+      // The server may have started even so; the plain call below joins it.
+    }
+    return this.run(args);
+  }
+
+  /** Blocks until `channel` is signalled (`wait-for -S`). A signal sent with
+   *  nobody waiting is kept, so the next wait returns at once. */
+  waitFor(channel: string): { done: Promise<number>; cancel: () => void } {
+    const proc = Bun.spawn([...this.base(), "wait-for", channel], { env: this.env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    return {
+      done: proc.exited,
+      cancel: () => {
+        try {
+          proc.kill();
+        } catch {
+          // already gone
+        }
+      },
+    };
+  }
+
+  /** The pane's state, or undefined when the session is gone. */
+  async pane(name: string): Promise<{ dead: boolean; status?: number; pid?: number } | undefined> {
+    const r = await this.run(["display-message", "-p", "-t", `=${name}:`, "#{pane_dead} #{pane_dead_status} #{pane_pid}"]);
+    if (r.code !== 0) return undefined;
+    const [dead, status, pid] = r.stdout.trim().split(" ");
+    return { dead: dead === "1", ...(status ? { status: Number(status) } : {}), ...(pid ? { pid: Number(pid) } : {}) };
+  }
+
+  /** The pane's last lines, as text. */
+  async capture(name: string, lines = 50): Promise<string> {
+    const r = await this.run(["capture-pane", "-p", "-J", "-t", `=${name}:`, "-S", `-${lines}`]);
+    return r.code === 0 ? r.stdout : "";
+  }
+
+  /** A bracketed paste (load-buffer, paste-buffer -p) and then Enter: one
+   *  turn, whatever newlines the text holds. */
+  async pasteAndSubmit(name: string, text: string): Promise<boolean> {
+    const buffer = `wissel-${name}`;
+    if ((await this.run(["load-buffer", "-b", buffer, "-"], text)).code !== 0) return false;
+    if ((await this.run(["paste-buffer", "-p", "-d", "-b", buffer, "-t", `=${name}:`])).code !== 0) return false;
+    return (await this.run(["send-keys", "-t", `=${name}:`, "Enter"])).code === 0;
+  }
+
+  /** Types `text` literally and presses Enter (a slash command). */
+  async typeAndSubmit(name: string, text: string): Promise<boolean> {
+    if ((await this.run(["send-keys", "-t", `=${name}:`, "-l", text])).code !== 0) return false;
+    return (await this.run(["send-keys", "-t", `=${name}:`, "Enter"])).code === 0;
+  }
+
+  async killSession(name: string): Promise<void> {
+    await this.run(["kill-session", "-t", `=${name}`]);
+  }
+
+  async killServer(): Promise<void> {
+    await this.run(["kill-server"]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The host.
+
+/** What a hook posts (claude's hook input, the fields Wissel reads). */
+export interface SessionHookInput {
+  hook_event_name: string;
+  session_id?: string;
+  transcript_path?: string;
+  /** SessionStart: "startup", "resume", "clear" or "compact". */
+  source?: string;
+  [key: string]: unknown;
+}
+
+/** The tmux host's own settings, beside CoordinatorSessionDeps. */
+export interface TmuxHostOptions extends TmuxOptions {
+  /** Default PANE_POLL_MS. */
+  pollMs?: number;
+  /** Default EXIT_WAIT_MS. */
+  exitWaitMs?: number;
+  /** The settings JSON passed with --settings: the hooks (card 2). Default
+   *  none, so until card 2 nothing tells the host a turn ended. */
+  hooksSettings?: (ws: Workstream, folder: string) => Record<string, unknown>;
+}
+
+/** What the tmux host borrows from CoordinatorSessionHost. */
+export interface TmuxHostContext {
+  deps: CoordinatorSessionDeps;
+  row(workstreamId: string): CoordinatorSessionRow;
+  setRow(workstreamId: string, patch: Partial<Omit<CoordinatorSessionRow, "workstreamId">>): CoordinatorSessionRow;
+  record(workstreamId: string, entry: NewTranscriptEntry): void;
+  raiseOwnerTask(task: NewOwnerTask): Promise<void>;
+  briefing(ws: Workstream): Promise<string>;
+  refuseUntrusted(ws: Workstream, folder: string, harness: Harness): Promise<StartOutcome>;
+  /** CoordinatorSessionHost.start: every check again, then launch(). */
+  start(workstreamId: string): Promise<StartOutcome>;
+  clock(): Date;
+  log(line: string): void;
+}
+
+interface TmuxLive {
+  name: string;
+  ws: Workstream;
+  harness: Harness;
+  folder: string;
+  /** Launched with --resume: it goes live on SessionStart. */
+  resumed: boolean;
+  stopping: boolean;
+  revoke?: () => void;
+  waiter?: { cancel: () => void };
+  poll?: ReturnType<typeof setInterval>;
+  checking?: Promise<void>;
+}
+
+export class TmuxSessionHost {
+  readonly tmux: Tmux;
+  private readonly live = new Map<string, TmuxLive>();
+  private readonly queues = new Map<string, string[]>();
+  private readonly crashes = new Map<string, number>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly opts: TmuxHostOptions;
+
+  constructor(private readonly ctx: TmuxHostContext) {
+    this.opts = ctx.deps.tmux ?? {};
+    this.tmux = new Tmux({ ...this.opts, log: this.opts.log ?? ((l) => ctx.log(l)) });
+  }
+
+  isRunning(workstreamId: string): boolean {
+    return this.live.has(workstreamId);
+  }
+
+  /** A crash backoff is waiting to start it again. */
+  retrying(workstreamId: string): boolean {
+    return this.retryTimers.has(workstreamId);
+  }
+
+  queued(workstreamId: string): string[] {
+    return [...(this.queues.get(workstreamId) ?? [])];
+  }
+
+  state(workstreamId: string): CoordinatorSessionRow {
+    return this.ctx.row(workstreamId);
+  }
+
+  /** Queues `text` without starting anything. */
+  enqueue(workstreamId: string, text: string): void {
+    const q = this.queues.get(workstreamId) ?? [];
+    q.push(text);
+    this.queues.set(workstreamId, q);
+  }
+
+  /** Queues `text` for the next idle moment. Not running: starts it. */
+  async send(workstreamId: string, text: string): Promise<StartOutcome> {
+    this.enqueue(workstreamId, text);
+    const live = this.live.get(workstreamId);
+    if (live && !live.stopping) {
+      await this.pump(workstreamId);
+      return { ok: true };
+    }
+    if (live || this.retryTimers.has(workstreamId)) return { ok: true };
+    return this.ctx.start(workstreamId);
+  }
+
+  /**
+   * Starts claude in the workstream's tmux session, after every check
+   * CoordinatorSessionHost runs. A session already there with a live pane
+   * is adopted; one with a dead pane gets a fresh pane (respawn-pane).
+   * Resumes when the row has a session id; else a fresh session id, a new
+   * briefing file and the first turn.
+   */
+  async launch(ws: Workstream, harness: Harness, folder: string): Promise<StartOutcome> {
+    const id = ws.id;
+    if (this.live.has(id)) return { ok: true };
+    const name = tmuxSessionName(id);
+    const there = await this.tmux.pane(name);
+    if (there && !there.dead) {
+      this.adopt(ws, harness, folder, name, true);
+      this.ctx.setRow(id, { host: "tmux", tmuxSession: name, ...(this.ctx.row(id).state === "live" ? {} : { state: "starting" as const }) });
+      return { ok: true };
+    }
+
+    const row = this.ctx.row(id);
+    const resumeId = row.sessionId;
+    const sessionId = resumeId ?? randomUUID();
+    const briefingFile = join(folder, BRIEFING_FILE);
+    // A resumed session needs the briefing again: the appended system
+    // prompt isn't kept in claude's session file. A fresh one gets a new one.
+    if (!resumeId || !existsSync(briefingFile)) {
+      const briefing = await this.ctx.briefing(ws);
+      await writeFile(briefingFile, `${briefing}\n`);
+      if (!resumeId) {
+        this.ctx.setRow(id, { briefedAt: this.ctx.clock().toISOString() });
+        this.ctx.record(id, { kind: "system", text: "Briefing sent: a fresh session, briefed from the board", data: { briefing } });
+      }
+    }
+    const mcpConfig = join(folder, MCP_CONFIG_FILE);
+    await writeFile(mcpConfig, `${JSON.stringify(mcpConfigFor(this.ctx.deps.mcpServerCommand ?? [process.execPath, "run", MCP_SERVER_PATH]), null, 2)}\n`);
+    const hooksFile = join(folder, HOOKS_FILE);
+    await writeFile(hooksFile, `${JSON.stringify(this.opts.hooksSettings?.(ws, folder) ?? {}, null, 2)}\n`);
+
+    const creds = this.ctx.deps.credentials?.(ws);
+    if (creds && !creds.ok) {
+      const error = `no coordinator token: ${creds.error}`;
+      this.ctx.setRow(id, { state: "stopped", lastError: error });
+      return { ok: false, error };
+    }
+    // The harness env and the token go in with -e on new-session, never on
+    // claude's command line. Empty values keep the board's own out.
+    const env: Record<string, string> = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: id, ...(this.ctx.deps.extraEnv ?? {}) };
+    const cmd = [...(this.ctx.deps.command ?? ["claude"]), ...(resumeId ? ["--resume", resumeId] : ["--session-id", sessionId]), "-n", `wissel coordinator: ${ws.name}`.slice(0, 80), "--settings", hooksFile, "--mcp-config", mcpConfig, "--strict-mcp-config", "--allowedTools", COORDINATOR_ALLOWED_TOOLS, "--append-system-prompt-file", briefingFile];
+    if (harness.model) cmd.push("--model", harness.model);
+    if (!resumeId) cmd.push(FIRST_TURN);
+    const envArgs = Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+
+    const r = there
+      ? await this.tmux.run(["respawn-pane", "-k", "-t", `=${name}:`, "-c", folder, ...envArgs, ...cmd])
+      : await this.tmux.startSession([
+          "new-session", "-d", "-s", name, "-x", String(TMUX_WIDTH), "-y", String(TMUX_HEIGHT), "-c", folder, ...envArgs, ...cmd,
+          ";", "set-option", "-w", "-t", `=${name}:`, "remain-on-exit", "on",
+          ";", "set-option", "-w", "-t", `=${name}:`, "window-size", "latest",
+          ";", "set-hook", "-t", `=${name}:`, "pane-died", `wait-for -S ${diedChannel(name)}`,
+        ]);
+    if (r.code !== 0) {
+      if (creds?.ok) creds.revoke();
+      const error = `tmux refused the session: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`.slice(0, 1000);
+      this.ctx.setRow(id, { state: "stopped", lastError: error });
+      return { ok: false, error };
+    }
+    const live = this.adopt(ws, harness, folder, name, Boolean(resumeId));
+    if (creds?.ok) live.revoke = creds.revoke;
+    this.ctx.setRow(id, {
+      host: "tmux",
+      tmuxSession: name,
+      state: "starting",
+      startedAt: this.ctx.clock().toISOString(),
+      lastError: undefined,
+      sessionId,
+      busy: !resumeId,
+      transcriptPath: claudeTranscriptPath(folder, sessionId, harness.env, this.ctx.deps.homeDir ?? homedir()),
+      ...(resumeId ? {} : { transcriptOffset: 0 }),
+    });
+    return { ok: true };
+  }
+
+  /** Board start: every tmux row whose session is still there is adopted
+   *  (no new process); one whose session went is idle, and starts on its
+   *  next input, resuming. */
+  async reconnect(ws: Workstream, harness: Harness | undefined, folder: string): Promise<void> {
+    const id = ws.id;
+    const row = this.ctx.row(id);
+    if (this.live.has(id) || row.host !== "tmux" || !row.tmuxSession) return;
+    if (row.state !== "starting" && row.state !== "live" && row.state !== "idle") return;
+    const pane = await this.tmux.pane(row.tmuxSession);
+    if (!pane || !harness) {
+      if (row.state !== "idle") this.ctx.setRow(id, { state: "idle", busy: false });
+      return;
+    }
+    this.adopt(ws, harness, folder, row.tmuxSession, true);
+    this.ctx.log(`coordinator session ${ws.name}: reconnected to tmux session ${row.tmuxSession}`);
+    if (row.state === "idle") this.ctx.setRow(id, { state: "live" });
+    // A pane that died while the board was down is a crash.
+    if (pane.dead) await this.check(id);
+  }
+
+  private adopt(ws: Workstream, harness: Harness, folder: string, name: string, resumed: boolean): TmuxLive {
+    const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false };
+    this.live.set(ws.id, live);
+    this.watch(ws.id, live);
+    return live;
+  }
+
+  /** The pane-died hook (a wait-for channel) and the poll. */
+  private watch(workstreamId: string, live: TmuxLive): void {
+    const loop = async () => {
+      while (this.live.get(workstreamId) === live && !live.stopping) {
+        const w = this.tmux.waitFor(diedChannel(live.name));
+        live.waiter = w;
+        const code = await w.done;
+        if (this.live.get(workstreamId) !== live || live.stopping) return;
+        // The server went (or the wait failed): the poll takes over.
+        if (code !== 0) return void (await this.check(workstreamId));
+        await this.check(workstreamId);
+      }
+    };
+    void loop();
+    live.poll = setInterval(() => void this.check(workstreamId), this.opts.pollMs ?? PANE_POLL_MS);
+    (live.poll as { unref?: () => void }).unref?.();
+  }
+
+  private unwatch(live: TmuxLive): void {
+    if (live.poll) clearInterval(live.poll);
+    live.poll = undefined;
+    live.waiter?.cancel();
+    live.waiter = undefined;
+  }
+
+  /** Whether the pane is still alive; a dead one (or a gone session) is
+   *  handled as a crash, once. */
+  private check(workstreamId: string): Promise<void> {
+    const live = this.live.get(workstreamId);
+    if (!live || live.stopping) return Promise.resolve();
+    if (live.checking) return live.checking;
+    live.checking = (async () => {
+      const pane = await this.tmux.pane(live.name);
+      if (this.live.get(workstreamId) !== live || live.stopping) return;
+      if (pane && !pane.dead) return;
+      const text = pane ? await this.tmux.capture(live.name) : "";
+      await this.onDead(workstreamId, live, pane?.status, text);
+    })().finally(() => {
+      live.checking = undefined;
+    });
+    return live.checking;
+  }
+
+  private revoke(live: TmuxLive): void {
+    const revoke = live.revoke ?? (() => this.ctx.deps.revokeCredentials?.(live.ws.id));
+    live.revoke = undefined;
+    try {
+      revoke();
+    } catch (err) {
+      this.ctx.log(`coordinator session: revoking the token failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async onDead(workstreamId: string, live: TmuxLive, status: number | undefined, paneText: string): Promise<void> {
+    this.unwatch(live);
+    if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
+    this.revoke(live);
+    const { ws, harness, folder } = live;
+    if (harnessLimitOf({ ok: false, summary: paneText }) === "untrusted-workspace") {
+      await this.ctx.refuseUntrusted(ws, folder, harness);
+      return;
+    }
+    const lastLine = paneText.split("\n").map((l) => l.trim()).filter((l) => l && !/^Pane is dead/i.test(l)).pop();
+    const lastError = `claude exited ${status ?? "(session gone)"}: ${lastLine ?? "no output"}`.slice(0, 1000);
+    const crashes = (this.crashes.get(workstreamId) ?? 0) + 1;
+    this.crashes.set(workstreamId, crashes);
+    const backoff = this.ctx.deps.backoffMs ?? CRASH_BACKOFF_MS;
+    if (crashes > backoff.length) {
+      this.crashes.delete(workstreamId);
+      this.ctx.setRow(workstreamId, { state: "failed", lastError, busy: false });
+      this.ctx.log(`coordinator session ${ws.name}: failed after ${crashes} crashes in a row: ${lastError}`);
+      await this.ctx.raiseOwnerTask({
+        title: `The coordinator session for ${ws.name} keeps crashing`,
+        why: `The coordinator session crashed ${crashes} times in a row, the last time with: ${lastError}. The workstream is back on decision cards until the session is restarted. Its tmux session ${live.name} keeps the last screen: tmux -L ${this.tmux.socket} attach -t ${live.name}`,
+        steps: [`Check that the ${harness.id} account can run claude${harness.env?.CLAUDE_CONFIG_DIR ? ` (CLAUDE_CONFIG_DIR=${harness.env.CLAUDE_CONFIG_DIR})` : ""}`, "Restart the coordinator session"],
+      });
+      return;
+    }
+    const wait = backoff[crashes - 1]!;
+    this.ctx.setRow(workstreamId, { state: "starting", lastError, busy: false });
+    this.ctx.log(`coordinator session ${ws.name}: crashed (${crashes} in a row), restarting in ${Math.round(wait / 1000)}s: ${lastError}`);
+    this.retryTimers.set(
+      workstreamId,
+      setTimeout(() => {
+        this.retryTimers.delete(workstreamId);
+        void this.ctx.start(workstreamId);
+      }, wait),
+    );
+  }
+
+  /**
+   * One hook from the session (card 2's route calls this). SessionStart
+   * records the session id and transcript path; UserPromptSubmit marks a
+   * turn running; Stop marks it ended, takes starting to live, and lets
+   * queued input in. Others are card 2's (PreToolUse).
+   */
+  async hook(workstreamId: string, input: SessionHookInput): Promise<void> {
+    const live = this.live.get(workstreamId);
+    if (!live || live.stopping) return;
+    const row = this.ctx.row(workstreamId);
+    switch (input.hook_event_name) {
+      case "SessionStart": {
+        this.ctx.setRow(workstreamId, {
+          ...(typeof input.session_id === "string" && input.session_id ? { sessionId: input.session_id } : {}),
+          ...(typeof input.transcript_path === "string" && input.transcript_path ? { transcriptPath: input.transcript_path } : {}),
+          ...(live.resumed && row.state === "starting" ? { state: "live" as const, busy: false } : {}),
+        });
+        if (typeof input.session_id === "string" && row.sessionId && input.session_id !== row.sessionId) this.ctx.log(`coordinator session ${live.ws.name}: SessionStart reports session ${input.session_id}, not ${row.sessionId}`);
+        break;
+      }
+      case "UserPromptSubmit":
+        this.ctx.setRow(workstreamId, { busy: true });
+        break;
+      case "Stop":
+        this.crashes.delete(workstreamId);
+        this.ctx.setRow(workstreamId, { busy: false, state: "live", lastTurnAt: this.ctx.clock().toISOString() });
+        break;
+      default:
+        return;
+    }
+    await this.pump(workstreamId);
+  }
+
+  /** Pastes what is queued as one turn, when live and not busy. Card 3
+   *  replaces the payload with a short nudge and the empty-prompt check. */
+  private async pump(workstreamId: string): Promise<void> {
+    const live = this.live.get(workstreamId);
+    if (!live || live.stopping) return;
+    const row = this.ctx.row(workstreamId);
+    if (row.state !== "live" || row.busy) return;
+    const q = this.queues.get(workstreamId) ?? [];
+    if (q.length === 0) return;
+    const text = q.splice(0).join("\n\n");
+    this.ctx.setRow(workstreamId, { busy: true });
+    if (!(await this.tmux.pasteAndSubmit(live.name, text))) {
+      this.queues.set(workstreamId, [text, ...(this.queues.get(workstreamId) ?? [])]);
+      this.ctx.setRow(workstreamId, { busy: false });
+      this.ctx.log(`coordinator session ${live.ws.name}: the paste into ${live.name} failed; the input waits`);
+    }
+  }
+
+  /** Stop: /exit, a wait, then kill-session. Also for a session this
+   *  board only knows from its row (adopted or not). */
+  async stop(workstreamId: string): Promise<void> {
+    const t = this.retryTimers.get(workstreamId);
+    if (t) clearTimeout(t);
+    this.retryTimers.delete(workstreamId);
+    this.crashes.delete(workstreamId);
+    const live = this.live.get(workstreamId);
+    const name = live?.name ?? this.ctx.row(workstreamId).tmuxSession;
+    if (live) {
+      live.stopping = true;
+      this.unwatch(live);
+      await live.checking?.catch(() => undefined);
+    }
+    if (name) {
+      const pane = await this.tmux.pane(name);
+      if (pane && !pane.dead) {
+        await this.tmux.typeAndSubmit(name, "/exit");
+        const end = Date.now() + (this.opts.exitWaitMs ?? EXIT_WAIT_MS);
+        while (Date.now() < end) {
+          const p = await this.tmux.pane(name);
+          if (!p || p.dead) break;
+          await Bun.sleep(100);
+        }
+      }
+      if (pane) await this.tmux.killSession(name);
+    }
+    if (live) {
+      this.revoke(live);
+      if (this.live.get(workstreamId) === live) this.live.delete(workstreamId);
+    } else if (name) this.ctx.deps.revokeCredentials?.(workstreamId);
+    this.ctx.setRow(workstreamId, { busy: false });
+  }
+
+  /** Board shutdown: the sessions keep running (and keep their tokens);
+   *  only this board's watchers and timers stop. */
+  shutdown(): void {
+    for (const t of this.retryTimers.values()) clearTimeout(t);
+    this.retryTimers.clear();
+    for (const live of this.live.values()) this.unwatch(live);
+    this.live.clear();
+  }
+}
+
+/** The wait-for channel the session's pane-died hook signals. */
+const diedChannel = (name: string) => `${name}-died`;
