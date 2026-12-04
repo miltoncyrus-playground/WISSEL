@@ -33,7 +33,8 @@ import type { Decision } from "./decisions.ts";
 import type { NewOwnerTask, OwnerTask } from "./owner-tasks.ts";
 import { nextRunAfter } from "../core/schedule-time.ts";
 import { authMode } from "./identity.ts";
-import { coordinatorModeOf, DEFAULT_DAILY_SPEND_USD, workstreamTimezone, type Workstream } from "./workstreams.ts";
+import { coordinatorHostOf, coordinatorModeOf, DEFAULT_DAILY_SPEND_USD, workstreamTimezone, type CoordinatorHostKind, type Workstream } from "./workstreams.ts";
+import { TmuxSessionHost, type SessionHookInput, type TmuxHostOptions } from "./coordinator-tmux.ts";
 
 export type CoordinatorSessionState = "stopped" | "starting" | "live" | "idle" | "failed";
 
@@ -57,6 +58,17 @@ export interface CoordinatorSessionRow {
   capDay?: string;
   /** When the last fresh briefing went: the daily fresh start counts from it. */
   briefedAt?: string;
+  /** Which host ran it last (docs/SDD-coordinator-tmux.md §3). Unset is
+   *  "stream", as for every row from before the tmux host. */
+  host?: CoordinatorHostKind;
+  /** The tmux host's session name: "wissel-coord-<first 8 of workstreamId>". */
+  tmuxSession?: string;
+  /** claude's session JSONL, read by the transcript tailer (card 4). */
+  transcriptPath?: string;
+  /** Bytes of transcriptPath already read. */
+  transcriptOffset?: number;
+  /** A turn is running (the tmux host's hooks say so). */
+  busy?: boolean;
 }
 
 /** Which judgment runs for a workstream now (§4.6), and why cards when
@@ -157,6 +169,12 @@ const OPTIONAL_COLUMNS: [name: string, ddl: string][] = [
   ["spendDay", "TEXT"],
   ["capDay", "TEXT"],
   ["briefedAt", "TEXT"],
+  // The tmux host (docs/SDD-coordinator-tmux.md §3).
+  ["host", "TEXT"],
+  ["tmuxSession", "TEXT"],
+  ["transcriptPath", "TEXT"],
+  ["transcriptOffset", "INTEGER"],
+  ["busy", "INTEGER"],
 ];
 
 type DbRow = { workstreamId: string; state: CoordinatorSessionState; spendTodayUsd: number | null } & Record<string, string | number | null>;
@@ -184,7 +202,10 @@ export class CoordinatorSessionStore {
   update(workstreamId: string, patch: Partial<Omit<CoordinatorSessionRow, "workstreamId">>): CoordinatorSessionRow {
     const next: CoordinatorSessionRow = { ...(this.get(workstreamId) ?? { workstreamId, state: "stopped", spendTodayUsd: 0 }), ...patch, workstreamId };
     const names = ["workstreamId", "state", ...OPTIONAL_COLUMNS.map(([n]) => n)];
-    const values = names.map((n) => (next as unknown as Record<string, string | number | undefined>)[n] ?? null);
+    const values = names.map((n) => {
+      const v = (next as unknown as Record<string, string | number | boolean | undefined>)[n];
+      return typeof v === "boolean" ? (v ? 1 : 0) : (v ?? null);
+    });
     this.db.run(`INSERT OR REPLACE INTO coordinator_sessions (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, values);
     return this.get(workstreamId)!;
   }
@@ -192,8 +213,11 @@ export class CoordinatorSessionStore {
 
 function toRow(r: DbRow): CoordinatorSessionRow {
   const row: CoordinatorSessionRow = { workstreamId: r.workstreamId, state: r.state, spendTodayUsd: r.spendTodayUsd ?? 0 };
-  for (const k of ["sessionId", "remoteSessionUrl", "startedAt", "lastTurnAt", "lastError", "spendDay", "capDay", "briefedAt"] as const) if (typeof r[k] === "string") row[k] = r[k] as string;
+  for (const k of ["sessionId", "remoteSessionUrl", "startedAt", "lastTurnAt", "lastError", "spendDay", "capDay", "briefedAt", "tmuxSession", "transcriptPath"] as const) if (typeof r[k] === "string") row[k] = r[k] as string;
   if (typeof r.contextTokens === "number") row.contextTokens = r.contextTokens;
+  if (r.host === "stream" || r.host === "tmux") row.host = r.host;
+  if (typeof r.transcriptOffset === "number") row.transcriptOffset = r.transcriptOffset;
+  if (typeof r.busy === "number") row.busy = r.busy !== 0;
   return row;
 }
 
@@ -377,6 +401,11 @@ export interface CoordinatorSessionDeps {
   /** Mints the coordinator token for each process (coordinatorCredentials).
    *  Without it the tools get no token and refuse every call. */
   credentials?: (ws: Workstream) => SessionCredentials;
+  /** Revokes every coordinator token of a workstream: for a tmux session
+   *  this board reconnected to, whose token an earlier board minted. */
+  revokeCredentials?: (workstreamId: string) => void;
+  /** The tmux host's settings (docs/SDD-coordinator-tmux.md §4.1). */
+  tmux?: TmuxHostOptions;
   /** argv of the Wissel MCP server. Default: this bun, MCP_SERVER_PATH. */
   mcpServerCommand?: string[];
   /** A `note` tool call: a transcript line once card 4's store exists. */
@@ -466,10 +495,24 @@ export class CoordinatorSessionHost {
   private tickTimer?: ReturnType<typeof setInterval>;
   /** Fresh starts under way, so one isn't begun twice. */
   private readonly refreshing = new Set<string>();
+  /** The tmux host, for a workstream whose coordinator.host is "tmux". */
+  readonly tmux: TmuxSessionHost;
 
   constructor(private readonly deps: CoordinatorSessionDeps) {
     this.clock = deps.clock ?? (() => new Date());
     this.log = deps.log ?? ((l) => console.log(l));
+    this.tmux = new TmuxSessionHost({
+      deps,
+      row: (id) => this.row(id),
+      setRow: (id, patch) => this.setRow(id, patch),
+      record: (id, entry) => this.record(id, entry),
+      raiseOwnerTask: (task) => this.raiseOwnerTask(task),
+      briefing: (ws) => this.briefing(ws),
+      refuseUntrusted: (ws, folder, harness) => this.refuseUntrusted(ws, folder, harness),
+      start: (id) => this.start(id),
+      clock: () => this.clock(),
+      log: (l) => this.log(l),
+    });
     this.unregisterShutdown = onShutdown(() => this.shutdown());
     const tickMs = deps.tickMs ?? TICK_MS;
     if (tickMs > 0) {
@@ -520,8 +563,46 @@ export class CoordinatorSessionHost {
     if (row.state === "failed") return { runsOn: "cards", reason: `the session is failed${row.lastError ? ` (${row.lastError})` : ""}; Restart it to go back to the session` };
     if (this.overCap(row, ws)) return { runsOn: "cards", reason: `the session reached today's spend cap of $${this.capOf(ws).toFixed(2)}; it is back after UTC midnight` };
     if (!this.harnessFor()) return { runsOn: "cards", reason: "no claude-cli harness is free" };
-    if (row.state === "stopped" && !this.live.has(workstreamId) && !this.starting.has(workstreamId)) return { runsOn: "cards", reason: "the session is stopped; Restart it to go back to the session" };
+    if (row.state === "stopped" && !this.isRunning(workstreamId) && !this.starting.has(workstreamId)) return { runsOn: "cards", reason: "the session is stopped; Restart it to go back to the session" };
     return { runsOn: "session" };
+  }
+
+  /** The host the workstream is set to (docs/SDD-coordinator-tmux.md §3). */
+  hostOf(workstreamId: string): CoordinatorHostKind {
+    const ws = this.deps.workstreams.get(workstreamId);
+    return ws ? coordinatorHostOf(ws) : "stream";
+  }
+
+  /** Whether the tmux host has (or may have) this workstream's session:
+   *  running here, waiting on a backoff, or the row says it ran in tmux. */
+  private onTmux(workstreamId: string): boolean {
+    return this.tmux.isRunning(workstreamId) || this.tmux.retrying(workstreamId) || this.deps.store.get(workstreamId)?.host === "tmux";
+  }
+
+  /** One hook from a tmux session (docs/SDD-coordinator-tmux.md §4.2):
+   *  card 2's POST /workstreams/:id/session/hook calls this. */
+  hook(workstreamId: string, input: SessionHookInput): Promise<void> {
+    return this.tmux.hook(workstreamId, input);
+  }
+
+  /** Board start: reconnects to every tmux session still running (§4.1).
+   *  Only rows that ran in tmux are looked at, so a board without any
+   *  never calls tmux. */
+  async reconnect(): Promise<void> {
+    for (const row of this.deps.store.list()) {
+      if (row.host !== "tmux") continue;
+      const ws = this.deps.workstreams.get(row.workstreamId);
+      if (!ws) continue;
+      try {
+        await this.tmux.reconnect(ws, this.harnessFor(), this.folderOf(ws.id));
+      } catch (err) {
+        this.log(`coordinator session ${ws.name}: reconnect failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  private folderOf(workstreamId: string): string {
+    return join(this.deps.homeDir ?? homedir(), ".wissel", "coordinator", workstreamId);
   }
 
   /** Every stream-json message from a session, and every state change. */
@@ -531,12 +612,12 @@ export class CoordinatorSessionHost {
   }
 
   isRunning(workstreamId: string): boolean {
-    return this.live.has(workstreamId);
+    return this.live.has(workstreamId) || this.tmux.isRunning(workstreamId);
   }
 
   /** Input waiting for the next turn. */
   queued(workstreamId: string): string[] {
-    return [...(this.queues.get(workstreamId) ?? [])];
+    return [...(this.queues.get(workstreamId) ?? []), ...this.tmux.queued(workstreamId)];
   }
 
   /** Sends one input: it goes as the next turn, or, while a turn runs or
@@ -547,6 +628,14 @@ export class CoordinatorSessionHost {
     if (row.state === "failed") return { ok: false, error: `the coordinator session is failed${row.lastError ? ` (${row.lastError})` : ""}; restart it first` };
     const ws = this.deps.workstreams.get(workstreamId);
     if (this.overCap(row, ws)) return { ok: false, error: `the coordinator session reached today's spend cap of $${this.capOf(ws).toFixed(2)}; decision cards run until UTC midnight` };
+    if (ws && coordinatorHostOf(ws) === "tmux") {
+      // Starting fresh: the new session takes the queue once it's live.
+      if (this.refreshing.has(workstreamId)) {
+        this.tmux.enqueue(workstreamId, text);
+        return { ok: true };
+      }
+      return this.tmux.send(workstreamId, text);
+    }
     const q = this.queues.get(workstreamId) ?? [];
     q.push(text);
     this.queues.set(workstreamId, q);
@@ -631,7 +720,7 @@ export class CoordinatorSessionHost {
    *  when the row has a session id; otherwise starts fresh with a
    *  briefing. */
   start(workstreamId: string): Promise<StartOutcome> {
-    if (this.live.has(workstreamId)) return Promise.resolve({ ok: true });
+    if (this.isRunning(workstreamId)) return Promise.resolve({ ok: true });
     const pending = this.starting.get(workstreamId);
     if (pending) return pending;
     const p = this.doStart(workstreamId).finally(() => this.starting.delete(workstreamId));
@@ -641,6 +730,12 @@ export class CoordinatorSessionHost {
 
   /** Stops the process; the conversation is kept for the next start. */
   async stop(workstreamId: string): Promise<void> {
+    await this.stopRunning(workstreamId);
+    this.setRow(workstreamId, { state: "stopped" });
+  }
+
+  /** Ends whichever host runs the session (either, after a host change). */
+  private async stopRunning(workstreamId: string): Promise<void> {
     this.clearRetry(workstreamId);
     this.crashes.delete(workstreamId);
     const live = this.live.get(workstreamId);
@@ -648,7 +743,7 @@ export class CoordinatorSessionHost {
       await this.endProcess(workstreamId, live, "stop");
       this.revokeToken(live);
     }
-    this.setRow(workstreamId, { state: "stopped" });
+    if (this.onTmux(workstreamId)) await this.tmux.stop(workstreamId);
   }
 
   /** Clears a failed session (and its crash count) and starts it again. */
@@ -668,14 +763,18 @@ export class CoordinatorSessionHost {
     this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
     for (const [id, live] of this.live) void this.endProcess(id, live, "shutdown");
+    // tmux sessions keep running; the next board reconnects (§4.1).
+    this.tmux.shutdown();
   }
 
-  /** Stops everything and unhooks from the server's shutdown. Tests. */
+  /** Stops everything and unhooks from the server's shutdown. Tests.
+   *  tmux sessions are left running, as on a board shutdown. */
   async dispose(): Promise<void> {
     this.unregisterShutdown();
     this.stopTicking();
     this.clearEventBatches();
     for (const id of [...this.retryTimers.keys()]) this.clearRetry(id);
+    this.tmux.shutdown();
     await Promise.all([...this.live].map(([id, live]) => this.endProcess(id, live, "shutdown")));
   }
 
@@ -701,7 +800,7 @@ export class CoordinatorSessionHost {
       const since = row.briefedAt ?? row.startedAt;
       if (!since || nextRunAfter(DAILY_REFRESH_CRON, workstreamTimezone(ws), new Date(since)) > now) continue;
       const live = this.live.get(id);
-      if (live?.busy || live?.exiting || this.starting.has(id)) continue;
+      if (live?.busy || live?.exiting || this.starting.has(id) || (this.tmux.isRunning(id) && row.busy)) continue;
       await this.freshStart(id, `the daily fresh start (04:00 ${workstreamTimezone(ws)})`);
     }
   }
@@ -717,13 +816,10 @@ export class CoordinatorSessionHost {
     this.refreshing.add(workstreamId);
     try {
       this.record(workstreamId, { kind: "system", text: `Fresh start: ${why}`, data: { fresh: why } });
-      const live = this.live.get(workstreamId);
-      if (live) {
-        await this.endProcess(workstreamId, live, "stop");
-        this.revokeToken(live);
-      }
-      this.setRow(workstreamId, { sessionId: undefined, contextTokens: undefined, remoteSessionUrl: undefined });
-      if (live) {
+      const running = this.isRunning(workstreamId);
+      if (running) await this.stopRunning(workstreamId);
+      this.setRow(workstreamId, { sessionId: undefined, contextTokens: undefined, remoteSessionUrl: undefined, transcriptPath: undefined, transcriptOffset: undefined });
+      if (running) {
         const r = await this.start(workstreamId);
         if (!r.ok) this.log(`coordinator session ${workstreamId}: fresh start refused: ${r.error}`);
       }
@@ -840,17 +936,19 @@ export class CoordinatorSessionHost {
       this.setRow(workstreamId, { state: "stopped", lastError: error });
       return { ok: false, error };
     }
-    const folder = join(this.deps.homeDir ?? homedir(), ".wissel", "coordinator", workstreamId);
+    const folder = this.folderOf(workstreamId);
     await mkdir(folder, { recursive: true });
     const trusted = await (this.deps.isTrusted ?? ((f, h) => claudeTrustsFolder(f, h.env, this.deps.homeDir)))(folder, harness);
     if (!trusted) return this.refuseUntrusted(ws, folder, harness);
+    // docs/SDD-coordinator-tmux.md §4.1: the same checks, then the tmux host.
+    if (coordinatorHostOf(ws) === "tmux") return this.tmux.launch(ws, harness, folder);
 
     const row = this.row(workstreamId);
     const resumeId = row.sessionId;
     // A conversation to resume and nothing to say to it: it waits, idle,
     // for its next input, which spawns it. Nothing runs while idle.
     if (resumeId && (this.queues.get(workstreamId)?.length ?? 0) === 0) {
-      this.setRow(workstreamId, { state: "idle", lastError: undefined });
+      this.setRow(workstreamId, { state: "idle", lastError: undefined, host: undefined, tmuxSession: undefined, busy: undefined });
       return { ok: true };
     }
     const briefing = resumeId ? undefined : await this.briefing(ws);
@@ -903,7 +1001,8 @@ export class CoordinatorSessionHost {
     }
     live.proc = proc;
     this.live.set(workstreamId, live);
-    this.setRow(workstreamId, { state: "starting", startedAt: this.clock().toISOString(), lastError: undefined });
+    // host unset is the stream host; a row the tmux host ran before forgets its tmux fields.
+    this.setRow(workstreamId, { state: "starting", startedAt: this.clock().toISOString(), lastError: undefined, host: undefined, tmuxSession: undefined, busy: undefined });
     void proc.done.then(
       (code) => this.onExit(workstreamId, ws, harness, live, code),
       (e) => this.onExit(workstreamId, ws, harness, live, -1, (e as Error).message),

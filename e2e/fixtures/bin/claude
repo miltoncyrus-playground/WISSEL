@@ -10,8 +10,14 @@
 # A coordinator session (`--input-format stream-json`, stdin held open,
 # docs/SDD-coordinator-session.md §6) goes to the multi-turn stand-in,
 # test/fixtures/claude-stream/claude, which answers from FAKE_CLAUDE_SCRIPT.
+#
+# A coordinator session on the tmux host (no -p, with --session-id or
+# --resume, docs/SDD-coordinator-tmux.md §6) goes to the same stand-in's
+# interactive mode.
 case " $* " in
   *" --input-format stream-json "*) exec "$(cd "$(dirname "$0")" && pwd)/../../../test/fixtures/claude-stream/claude" "$@" ;;
+  *" -p "*) ;;
+  *" --session-id "*|*" --resume "*) exec "$(cd "$(dirname "$0")" && pwd)/../../../test/fixtures/claude-stream/claude" "$@" ;;
 esac
 case " $* " in
   *" --version "*) echo "2.1.0 (Claude Code, e2e stand-in)"; exit 0 ;;

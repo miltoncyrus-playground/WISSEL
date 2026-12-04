@@ -10,6 +10,9 @@
 // them, the host breaks; see the version note beside the spawn in
 // src/services/coordinator-session.ts.
 //
+// Without -p it runs its interactive mode instead (interactive.ts): the
+// tmux host's stand-in (docs/SDD-coordinator-tmux.md §6).
+//
 // Environment:
 // - FAKE_CLAUDE_SCRIPT: path to a JSON Script (below). Optional.
 // - FAKE_CLAUDE_LOG: path to a JSONL log, appended to: one
@@ -60,6 +63,13 @@ log({ event: "spawn", argv, pid: process.pid });
 
 const base: Script = process.env.FAKE_CLAUDE_SCRIPT ? (JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCRIPT, "utf8")) as Script) : {};
 const script: Script = { ...base, ...(base.spawns?.[spawnIndex] ?? {}) };
+
+// Without -p it is the interactive claude in a tmux pane
+// (docs/SDD-coordinator-tmux.md §6): interactive.ts.
+if (!argv.includes("-p")) {
+  const { runInteractive } = await import("./interactive.ts");
+  await runInteractive(argv, script, log);
+}
 
 const resumeAt = argv.indexOf("--resume");
 const sessionId = resumeAt >= 0 ? argv[resumeAt + 1]! : (script.sessionId ?? `fake-session-${process.pid}`);
