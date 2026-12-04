@@ -29,6 +29,9 @@
 //   and its prompt line is empty, a one-line nudge ("2 new events. Call
 //   wissel_inbox.") goes in as a bracketed paste; the session reads the
 //   payload, fenced, through the wissel_inbox tool (takeInbox).
+// - Attach (§4.5, card 5): attachCommand() is the line the window shows;
+//   the client-attached and client-detached hooks make `terminal` entries.
+//   The browser terminal is src/services/terminal-bridge.ts.
 //
 // CLI version (§9). NOT YET CHECKED on the real CLI: see the checklist in
 // scripts/spike-coordinator-tmux.ts. The stand-in's interactive mode
@@ -37,7 +40,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Harness } from "../core/types.ts";
 import { harnessLimitOf } from "../core/harness-limit.ts";
@@ -128,6 +131,47 @@ export function promptLineEmpty(screen: string): boolean {
 /** The tmux session's name: "wissel-coord-<first 8 of workstreamId>". */
 export const tmuxSessionName = (workstreamId: string): string => `wissel-coord-${workstreamId.slice(0, 8)}`;
 
+/** The command that attaches a terminal to the session (§4.5), as the
+ *  window shows it: `tmux -L wissel attach -t wissel-coord-<ws8>`. */
+export const attachCommand = (name: string, socket: string = TMUX_SOCKET): string => `tmux -L ${socket} attach -t ${name}`;
+
+/** The pids of the tmux control-mode clients the browser terminal bridge
+ *  runs (src/services/terminal-bridge.ts). Their attaches are recorded by
+ *  the websocket, with who is signed in, so the client-attached hook skips
+ *  them. */
+export const bridgeClientPids = new Set<number>();
+
+/** One client attached to a session, from list-clients. */
+export interface TmuxClient {
+  pid: number;
+  tty: string;
+  user: string;
+  termname: string;
+  control: boolean;
+  readOnly: boolean;
+}
+
+const CLIENT_FORMAT = ["#{client_pid}", "#{client_tty}", "#{client_user}", "#{client_termname}", "#{client_control_mode}", "#{client_readonly}"].join("\t");
+
+export function parseClients(stdout: string): TmuxClient[] {
+  return stdout
+    .split("\n")
+    .filter((l) => l.trim())
+    .map((l) => {
+      const [pid, tty, user, termname, control, readOnly] = l.split("\t");
+      return { pid: Number(pid), tty: tty ?? "", user: user ?? "", termname: termname ?? "", control: control === "1", readOnly: readOnly === "1" };
+    })
+    .filter((c) => Number.isInteger(c.pid) && c.pid > 0);
+}
+
+/** A "terminal" transcript entry's text for a client attaching or
+ *  detaching (§4.5): who, and from where. */
+export function clientEntryText(c: TmuxClient, event: "attached" | "detached", fallbackUser: string): string {
+  const who = c.user || fallbackUser;
+  const where = c.control ? "tmux control mode" : c.tty ? `${c.tty}${c.termname ? `, ${c.termname}` : ""}` : "a terminal";
+  return `${who} ${event === "attached" ? "attached to" : "detached from"} the session (${where}${c.readOnly ? ", read-only" : ""})`;
+}
+
 /** Where claude keeps a session's JSONL: <config dir>/projects/<cwd with
  *  every non-alphanumeric as "-">/<sessionId>.jsonl. The SessionStart hook
  *  gives the real path and replaces this guess. */
@@ -180,7 +224,8 @@ export class Tmux {
     return Bun.which(binary) !== null;
   }
 
-  private env(): Record<string, string> {
+  /** The env every tmux call gets: the board's own, minus TMUX. */
+  env(): Record<string, string> {
     // A board running inside the owner's tmux must not talk to that one.
     const { TMUX: _t, TMUX_PANE: _p, ...rest } = process.env;
     return rest as Record<string, string>;
@@ -265,6 +310,12 @@ export class Tmux {
   async typeAndSubmit(name: string, text: string): Promise<boolean> {
     if ((await this.run(["send-keys", "-t", `=${name}:`, "-l", text])).code !== 0) return false;
     return (await this.run(["send-keys", "-t", `=${name}:`, "Enter"])).code === 0;
+  }
+
+  /** The clients attached to the session, or undefined when it is gone. */
+  async clients(name: string): Promise<TmuxClient[] | undefined> {
+    const r = await this.run(["list-clients", "-t", `=${name}`, "-F", CLIENT_FORMAT]);
+    return r.code === 0 ? parseClients(r.stdout) : undefined;
   }
 
   async killSession(name: string): Promise<void> {
@@ -401,6 +452,13 @@ interface TmuxLive {
   /** The wait ran out and the nudge went to the chat view: the next Stop
    *  tries again. */
   gaveUp?: boolean;
+  /** The clients attached when last looked (§4.5), by pid, each marked
+   *  when it is the browser bridge's own. Undefined until the first look. */
+  clients?: Map<number, TmuxClient & { bridge: boolean }>;
+  /** The client-attached and client-detached hooks' wait-for. */
+  clientsWaiter?: { cancel: () => void };
+  /** The look at the clients running now: one at a time. */
+  clientsLook?: Promise<void>;
 }
 
 /** One queued input: the payload, and whether a nudge has named it. */
@@ -601,8 +659,55 @@ export class TmuxSessionHost {
     const live: TmuxLive = { name, ws, harness, folder, resumed, stopping: false, pasted: resumed ? [] : [FIRST_TURN], hookSeq: 0, promptSeq: 0, stopSeq: 0 };
     this.live.set(ws.id, live);
     this.watch(ws.id, live);
+    this.watchClients(ws.id, live);
     this.follow(ws.id, live);
     return live;
+  }
+
+  /**
+   * Attaching and detaching (§4.5): the session's client-attached and
+   * client-detached hooks signal a wait-for channel, and each signal (and
+   * each pane poll, the backstop) compares list-clients with the last look.
+   * A client that came or went is a `terminal` entry in the transcript:
+   * who (its tmux user) and from where (its tty). The browser bridge's own
+   * clients are left out: the websocket records those, with who signed in.
+   * The hooks are set on adopt too, so a session started before them gets
+   * them. The first look is the baseline and records nothing.
+   */
+  private watchClients(workstreamId: string, live: TmuxLive): void {
+    const channel = clientsChannel(live.name);
+    const loop = async () => {
+      for (const hook of ["client-attached", "client-detached"]) await this.tmux.run(["set-hook", "-t", `=${live.name}:`, hook, `wait-for -S ${channel}`]);
+      await this.lookAtClients(workstreamId, live);
+      while (this.live.get(workstreamId) === live && !live.stopping) {
+        const w = this.tmux.waitFor(channel);
+        live.clientsWaiter = w;
+        const code = await w.done;
+        if (this.live.get(workstreamId) !== live || live.stopping || code !== 0) return;
+        await this.lookAtClients(workstreamId, live);
+      }
+    };
+    loop().catch((err) => this.ctx.log(`coordinator session ${live.ws.name}: watching terminal clients failed: ${(err as Error).message}`));
+  }
+
+  private lookAtClients(workstreamId: string, live: TmuxLive): Promise<void> {
+    const next = (live.clientsLook ?? Promise.resolve()).then(async () => {
+      const now = await this.tmux.clients(live.name);
+      if (!now || this.live.get(workstreamId) !== live) return;
+      const before = live.clients;
+      const seen = new Map(now.map((c) => [c.pid, { ...c, bridge: before?.get(c.pid)?.bridge ?? bridgeClientPids.has(c.pid) }]));
+      live.clients = seen;
+      if (!before) return;
+      const me = osUser();
+      const entry = (c: TmuxClient & { bridge: boolean }, event: "attached" | "detached") => {
+        if (c.bridge) return;
+        this.ctx.record(workstreamId, { kind: "terminal", text: clientEntryText(c, event, me), data: { event, via: "tmux", user: c.user || me, tty: c.tty, termname: c.termname, control: c.control, readOnly: c.readOnly } });
+      };
+      for (const c of seen.values()) if (!before.has(c.pid)) entry(c, "attached");
+      for (const c of before.values()) if (!seen.has(c.pid)) entry(c, "detached");
+    });
+    live.clientsLook = next.catch(() => undefined);
+    return next;
   }
 
   /** Starts the transcript tailer (§4.4) on the row's transcriptPath. */
@@ -672,6 +777,8 @@ export class TmuxSessionHost {
     this.endPromptWait(live);
     live.waiter?.cancel();
     live.waiter = undefined;
+    live.clientsWaiter?.cancel();
+    live.clientsWaiter = undefined;
   }
 
   /** Whether the pane is still alive; a dead one (or a gone session) is
@@ -683,7 +790,7 @@ export class TmuxSessionHost {
     live.checking = (async () => {
       const pane = await this.tmux.pane(live.name);
       if (this.live.get(workstreamId) !== live || live.stopping) return;
-      if (pane && !pane.dead) return;
+      if (pane && !pane.dead) return void (await this.lookAtClients(workstreamId, live).catch(() => undefined));
       const text = pane ? await this.tmux.capture(live.name) : "";
       await this.onDead(workstreamId, live, pane?.status, text);
     })().finally(() => {
@@ -935,3 +1042,15 @@ export class TmuxSessionHost {
 
 /** The wait-for channel the session's pane-died hook signals. */
 const diedChannel = (name: string) => `${name}-died`;
+/** The wait-for channel its client-attached and client-detached hooks signal. */
+const clientsChannel = (name: string) => `${name}-clients`;
+
+/** Whoever runs the board: the tmux server is theirs, so a client with no
+ *  client_user (an older tmux) is theirs too. */
+function osUser(): string {
+  try {
+    return userInfo().username;
+  } catch {
+    return "the board's user";
+  }
+}

@@ -907,7 +907,9 @@ export class CoordinatorSessionHost {
   }
 
   /** One transcript line (card 4). A failing store never stops the session. */
-  private record(workstreamId: string, entry: NewTranscriptEntry): void {
+  /** Appends to the session's transcript (the browser terminal records its
+   *  connects here too, docs/SDD-coordinator-tmux.md §4.7). */
+  record(workstreamId: string, entry: NewTranscriptEntry): void {
     if (!this.deps.transcript) return;
     try {
       this.deps.transcript.append(workstreamId, entry);
