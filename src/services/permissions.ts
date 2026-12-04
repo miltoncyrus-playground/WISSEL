@@ -212,7 +212,9 @@ export const isCoordinatorPrincipal = (principalId: string) => principalId.start
  *  action by that role. Its session's hooks post to
  *  `POST /workstreams/<its own>/session/hook` (docs/SDD-coordinator-tmux.md
  *  §4.2), which only reports a turn and asks the gate about a tool, so it
- *  is not a second way to act. It never reaches members, grants, tokens, the
+ *  is not a second way to act; and `wissel_inbox` posts to
+ *  `POST /workstreams/<its own>/session/inbox` (§4.6), which only takes the
+ *  session's own waiting input. It never reaches members, grants, tokens, the
  *  host, settings, harnesses or the audit log (identity SDD §6:
  *  host.admin and member.manage are never the coordinator's), so nothing
  *  a fenced PR body says can change a role, a grant or a setting. */
@@ -224,7 +226,7 @@ export function coordinatorReaches(method: string, pathname: string, workstreamI
       return "\u0000";
     }
   });
-  if (method === "POST") return p[0] === "workstreams" && p[1] === workstreamId && ((p.length === 3 && p[2] === "actions") || (p.length === 4 && p[2] === "session" && p[3] === "hook"));
+  if (method === "POST") return p[0] === "workstreams" && p[1] === workstreamId && ((p.length === 3 && p[2] === "actions") || (p.length === 4 && p[2] === "session" && (p[3] === "hook" || p[3] === "inbox")));
   if (method !== "GET" && method !== "HEAD") return false;
   if (pathname === "/me") return true;
   if (p[0] === "tasks") return p.length >= 1 && p.length <= 3;
@@ -345,6 +347,8 @@ export const WRITE_ROUTES: RouteRule[] = [
   // The tmux session's hooks (docs/SDD-coordinator-tmux.md §4.2): that
   // workstream's coordinator token only.
   r("POST", "/workstreams/*/session/hook", "service", "workstream"),
+  // wissel_inbox (§4.6): the session takes its waiting input.
+  r("POST", "/workstreams/*/session/inbox", "service", "workstream"),
   r("POST", "/decisions/*/flip", ["policy.edit"]),
   r("POST", "/inbox", ["card.create"]),
   r("POST", "/lessons/*/approve", ["policy.edit"]),

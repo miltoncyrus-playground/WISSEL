@@ -102,7 +102,7 @@ describe("start and briefing", () => {
     await waitFor(() => t.host.row(t.ws.id).state === "live", 5000, "live");
 
     const [spawn] = t.spawns();
-    expect(spawn!.argv).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "default", "--mcp-config", join(t.dir, ".wissel", "coordinator", t.ws.id, "wissel-mcp.json"), "--strict-mcp-config", "--allowedTools", "mcp__wissel__*"]);
+    expect(spawn!.argv).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "default", "--mcp-config", join(t.dir, ".wissel", "coordinator", t.ws.id, "wissel-mcp.json"), "--strict-mcp-config", "--allowedTools", "mcp__wissel__*,mcp__wissel__wissel_inbox"]);
     const stdin = t.log().filter((e) => e.event === "stdin").map((e) => JSON.parse(e.line!) as { type: string; request?: { subtype: string } });
     expect(stdin[0]).toMatchObject({ type: "control_request", request: { subtype: "remote_control" } });
     expect(stdin[1]!.type).toBe("user");

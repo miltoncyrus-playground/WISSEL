@@ -331,13 +331,16 @@ describe.skipIf(!HAVE_TMUX)("the tmux host's transcript", () => {
     ]);
 
     // Sent from the board: recorded once, when sent (owner and event), and
-    // not again when the tailer reads the pasted line back.
+    // not again when the tailer reads the nudge back.
     const replyTo = (n: number, text: string) => `reply ${n}: ${text.replace(/\s+/g, " ").slice(0, 80)}`;
+    const ownerNudge = "1 owner message. Call wissel_inbox.";
+    const eventNudge = "1 new event and 1 owner message. Call wissel_inbox.";
     expect(await w.host.sendOwnerMessage(w.ws.id, "hi")).toEqual({ ok: true });
-    await waitFor(() => w.entries().some((e) => e.text === replyTo(2, `${OWNER_MESSAGE_HEADER}\nhi`)), 10_000, "the owner's turn");
+    await waitFor(() => w.entries().some((e) => e.text === replyTo(2, ownerNudge)), 10_000, "the owner's turn");
     await waitFor(() => w.host.row(w.ws.id).busy === false, 10_000, "idle");
-    w.host.sendEvent(w.ws.id, "card CHK-2 is done");
-    await waitFor(() => w.entries().some((e) => e.text === replyTo(3, `${EVENTS_HEADER}\ncard CHK-2 is done`)), 10_000, "the events turn");
+    w.host.sendEvent(w.ws.id, "- card CHK-2 is done");
+    await waitFor(() => w.entries().some((e) => e.text === replyTo(3, eventNudge)), 10_000, "the events turn");
+    expect(w.host.inbox(w.ws.id)).toEqual([`${OWNER_MESSAGE_HEADER}\nhi`, `${EVENTS_HEADER}\n- card CHK-2 is done`]);
     await waitFor(() => w.host.row(w.ws.id).busy === false, 10_000, "idle");
     // Typed in the terminal by someone attached: the owner's own turn.
     expect(await w.tmux.typeAndSubmit(w.name, "typed by me")).toBe(true);
@@ -346,9 +349,9 @@ describe.skipIf(!HAVE_TMUX)("the tmux host's transcript", () => {
     await waitFor(() => w.host.row(w.ws.id).transcriptOffset === statSync(row.transcriptPath!).size, 5000, "the offset kept");
     expect(w.entries().slice(2).map((e) => [e.kind, e.text])).toEqual([
       ["owner", "hi"],
-      ["assistant", replyTo(2, `${OWNER_MESSAGE_HEADER}\nhi`)],
-      ["event", "card CHK-2 is done"],
-      ["assistant", replyTo(3, `${EVENTS_HEADER}\ncard CHK-2 is done`)],
+      ["assistant", replyTo(2, ownerNudge)],
+      ["event", "- card CHK-2 is done"],
+      ["assistant", replyTo(3, eventNudge)],
       ["owner", "typed by me"],
       ["assistant", replyTo(4, "typed by me")],
     ]);
