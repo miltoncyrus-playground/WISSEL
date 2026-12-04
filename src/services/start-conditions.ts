@@ -65,6 +65,15 @@ export function cardFilesError(v: unknown): string | undefined {
   return undefined;
 }
 
+/** Whether a card-done condition on `card` holds: the card is done and,
+ *  when it was delivered as a PR, that PR is merged. A PR-delivered card
+ *  is done as soon as its PR opens; a card waiting for it needs its code
+ *  on main, so it waits for the merge (the PR watcher records it). */
+export function cardLanded(card: Pick<TaskCard, "status" | "pr"> | undefined): boolean {
+  if (card?.status !== "done") return false;
+  return !card.pr || card.pr.watch?.lifecycle === "merged";
+}
+
 /** A condition in words, for logs and the board. */
 export function describeCondition(c: StartCondition): string {
   if (c.kind === "card-done") return `card ${c.cardId.slice(0, 8)} done`;
@@ -94,7 +103,7 @@ export class StartConditionChecker {
   async firstUnmet(conditions: StartCondition[], byId: Map<string, TaskCard>, liveTip: (t: TaskCard | undefined) => TaskCard | undefined): Promise<StartCondition | undefined> {
     for (const c of conditions) {
       if (c.kind === "card-done") {
-        if (liveTip(byId.get(c.cardId))?.status !== "done") return c;
+        if (!cardLanded(liveTip(byId.get(c.cardId)))) return c;
         continue;
       }
       if (c.kind === "held") return c;

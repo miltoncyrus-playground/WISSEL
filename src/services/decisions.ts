@@ -27,9 +27,9 @@
 //   channel) and follow-up cards (started unless held).
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { StartCondition } from "../core/types.ts";
 import { lastFencedBlock } from "../executors/fenced-block.ts";
 import type { DecisionKind } from "./workstreams.ts";
+import { planOrder, type PlannedWait } from "./plan-start.ts";
 
 export const DECISION_LABEL = "decision";
 export const IMPLEMENTED_KINDS = ["plan-batch", "decide-default", "triage-red", "resolve-conflict", "read-owner-comments"] as const;
@@ -44,7 +44,8 @@ export interface PlannedCard {
   labels?: string[];
   files?: string[];
   tier?: string;
-  waitsFor?: StartCondition[];
+  /** Start conditions, or a sibling planned card's key (plan-start.ts). */
+  waitsFor?: PlannedWait[];
 }
 
 /** Labels a planned card or follow-up gets when the decider names none.
@@ -89,10 +90,12 @@ export function parseDecision(raw: string, expected?: DecisionKind): DecisionOut
       if (!c || !str(c.title, 200) || typeof c.body !== "string") return null;
       if (c.key !== undefined && (typeof c.key !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(c.key))) return null;
       if (c.files !== undefined && !(Array.isArray(c.files) && c.files.every((f) => typeof f === "string"))) return null;
-      if (c.waitsFor !== undefined && !Array.isArray(c.waitsFor)) return null;
+      if (c.waitsFor !== undefined && !(Array.isArray(c.waitsFor) && c.waitsFor.every((w) => (typeof w === "string" && w.length > 0) || (typeof w === "object" && w !== null && !Array.isArray(w))))) return null;
       if (c.labels !== undefined && !(Array.isArray(c.labels) && c.labels.length <= 8 && c.labels.every((l) => typeof l === "string" && /^[a-z0-9][a-z0-9:_-]{0,39}$/.test(l)))) return null;
-      cards.push({ title: c.title as string, body: c.body, ...(c.key ? { key: c.key as string } : {}), ...(c.files ? { files: c.files as string[] } : {}), ...(typeof c.tier === "string" ? { tier: c.tier } : {}), ...(Array.isArray(c.labels) && c.labels.length ? { labels: [...new Set(c.labels as string[])] } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor as StartCondition[] } : {}) });
+      cards.push({ title: c.title as string, body: c.body, ...(c.key ? { key: c.key as string } : {}), ...(c.files ? { files: c.files as string[] } : {}), ...(typeof c.tier === "string" ? { tier: c.tier } : {}), ...(Array.isArray(c.labels) && c.labels.length ? { labels: [...new Set(c.labels as string[])] } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor as PlannedWait[] } : {}) });
     }
+    // Every key a card waits for is a sibling's, with no circle.
+    if (!planOrder(cards).ok) return null;
     return { kind: "plan-batch", cards };
   }
   if (o.kind === "decide-default") {
@@ -131,7 +134,7 @@ export function parseDecision(raw: string, expected?: DecisionKind): DecisionOut
 
 /** Each kind's output contract (also the session's triage turn, inbox.ts). */
 export const SCHEMA: Record<ImplementedKind, string> = {
-  "plan-batch": '{"kind": "plan-batch", "cards": [{"key": "A5", "title": "...", "body": "...", "labels": ["code"], "files": ["src/..."], "waitsFor": []}]}  (1 to 10 cards; labels route the card: "code" for code work, "docs" for docs)',
+  "plan-batch": '{"kind": "plan-batch", "cards": [{"key": "A5", "title": "...", "body": "...", "labels": ["code"], "files": ["src/..."], "waitsFor": ["A4"]}]}  (1 to 10 cards; labels route the card: "code" for code work, "docs" for docs; waitsFor lists the keys of cards in this same plan that must be done, merged when delivered as a PR, before this one starts, or [] for none)',
   "decide-default": '{"kind": "decide-default", "text": "the default you would take", "alternative": "the other reasonable choice", "lean": "why the default"}',
   "triage-red": '{"kind": "triage-red", "verdict": "retry" | "fix-round" | "spec-question", "reason": "..."}',
   "resolve-conflict": '{"kind": "resolve-conflict", "verdict": "card", "resolution": "how to resolve each conflicting file, and why"}  or  {"kind": "resolve-conflict", "verdict": "ask", "question": "what only the owner can decide", "reason": "..."}',
