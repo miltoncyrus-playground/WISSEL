@@ -118,8 +118,10 @@ export const DEFAULT_INSTRUCTIONS_PATH =join(import.meta.dir, "..", "..", "agent
 /** The Wissel MCP server's entry point. */
 export const MCP_SERVER_PATH = join(import.meta.dir, "..", "mcp", "wissel-coordinator.ts");
 /** Everything the session may call: the Wissel tools and nothing else,
- *  so no Bash, no file edits and no gh. */
-export const COORDINATOR_ALLOWED_TOOLS = "mcp__wissel__*";
+ *  so no Bash, no file edits and no gh. wissel_inbox, the tool the tmux
+ *  host's nudge names (docs/SDD-coordinator-tmux.md §4.6), is named as
+ *  well, so nothing about it is left to the wildcard. */
+export const COORDINATOR_ALLOWED_TOOLS = "mcp__wissel__*,mcp__wissel__wissel_inbox";
 export const MCP_CONFIG_FILE = "wissel-mcp.json";
 /** The tool whose calls the host records as notes. */
 export const NOTE_TOOL = "mcp__wissel__note";
@@ -630,6 +632,26 @@ export class CoordinatorSessionHost {
   /** Input waiting for the next turn. */
   queued(workstreamId: string): string[] {
     return [...(this.queues.get(workstreamId) ?? []), ...this.tmux.queued(workstreamId)];
+  }
+
+  /**
+   * wissel_inbox (docs/SDD-coordinator-tmux.md §4.6): every input waiting
+   * for the session, oldest first, fenced as it would go as a turn, and
+   * taken off the queue, so each is delivered once. For the tmux host that
+   * is everything its nudges named; the stream host keeps sending turns,
+   * and a call there takes what waits for the next one. Events still in
+   * their batch window come last, as one batch.
+   */
+  inbox(workstreamId: string): string[] {
+    const out = [...this.tmux.takeInbox(workstreamId), ...(this.queues.get(workstreamId) ?? [])];
+    this.queues.delete(workstreamId);
+    const batch = this.eventBatches.get(workstreamId);
+    if (batch) {
+      clearTimeout(batch.timer);
+      this.eventBatches.delete(workstreamId);
+      out.push([EVENTS_HEADER, ...batch.texts].join("\n"));
+    }
+    return out;
   }
 
   /** Sends one input: it goes as the next turn, or, while a turn runs or

@@ -146,7 +146,7 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     expect(row.sessionId).toMatch(/^[0-9a-f-]{36}$/);
     expect(spawn!.argv).toEqual([
       "--session-id", row.sessionId!, "-n", "wissel coordinator: Checkout flow",
-      "--settings", join(w.folder, HOOKS_FILE), "--mcp-config", join(w.folder, "wissel-mcp.json"), "--strict-mcp-config", "--allowedTools", "mcp__wissel__*",
+      "--settings", join(w.folder, HOOKS_FILE), "--mcp-config", join(w.folder, "wissel-mcp.json"), "--strict-mcp-config", "--allowedTools", "mcp__wissel__*,mcp__wissel__wissel_inbox",
       "--append-system-prompt-file", join(w.folder, BRIEFING_FILE), FIRST_TURN,
     ]);
     // The token came in with -e, never on the command line.
@@ -165,11 +165,13 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     expect(await showOption(w, "remain-on-exit")).toBe("on");
     expect(await showOption(w, "window-size")).toBe("latest");
 
-    // Input while idle: one bracketed paste, one turn, newlines and all.
+    // Input while idle: a one-line nudge as a bracketed paste, one turn;
+    // the payload waits for wissel_inbox.
     expect(await host.send(w.ws.id, "first line\nsecond line")).toEqual({ ok: true });
-    await waitFor(() => w.inputs().length === 2, 10_000, "the pasted turn");
-    expect(w.inputs()[1]).toMatchObject({ text: "first line\nsecond line", pasted: true });
+    await waitFor(() => w.inputs().length === 2, 10_000, "the nudge");
+    expect(w.inputs()[1]).toMatchObject({ text: "1 request. Call wissel_inbox.", pasted: true });
     await waitFor(() => host.row(w.ws.id).busy === false, 10_000, "idle again");
+    expect(host.inbox(w.ws.id)).toEqual(["first line\nsecond line"]);
     // At most one session per workstream.
     expect(await host.start(w.ws.id)).toEqual({ ok: true });
     expect(w.spawns()).toHaveLength(1);
@@ -182,8 +184,14 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     await waitFor(() => host.row(w.ws.id).busy === true && w.inputs().length === 1, 10_000, "the first turn running");
     await host.send(w.ws.id, "queued while busy");
     expect(host.queued(w.ws.id)).toEqual(["queued while busy"]);
-    await waitFor(() => w.inputs().length === 2, 10_000, "the queued turn");
-    expect(w.inputs()[1]!.text).toBe("queued while busy");
+    await waitFor(() => w.inputs().length === 2, 10_000, "the nudge after the Stop");
+    expect(w.inputs()[1]!.text).toBe("1 request. Call wissel_inbox.");
+    // Named by the nudge, it waits for wissel_inbox, and no second nudge.
+    await waitFor(() => host.row(w.ws.id).busy === false, 10_000, "idle");
+    await Bun.sleep(300);
+    expect(w.inputs()).toHaveLength(2);
+    expect(host.queued(w.ws.id)).toEqual(["queued while busy"]);
+    expect(host.inbox(w.ws.id)).toEqual(["queued while busy"]);
     expect(host.queued(w.ws.id)).toEqual([]);
   });
 
@@ -257,8 +265,9 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     expect(second.isRunning(w.ws.id)).toBe(true);
     expect(second.row(w.ws.id).state).toBe("live");
     await second.send(w.ws.id, "after the board restart");
-    await waitFor(() => w.inputs().length === 2, 10_000, "the turn after reconnect");
-    expect(w.inputs()[1]!.text).toBe("after the board restart");
+    await waitFor(() => w.inputs().length === 2, 10_000, "the nudge after reconnect");
+    expect(w.inputs()[1]!.text).toBe("1 request. Call wissel_inbox.");
+    expect(second.inbox(w.ws.id)).toEqual(["after the board restart"]);
     expect(w.spawns()).toHaveLength(1);
 
     // Gone while the board was down: idle, to start on its next input.
