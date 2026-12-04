@@ -9,7 +9,7 @@ import { DecisionStore, type Decision } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
 import { HarnessPool } from "../src/core/harness-pool.ts";
 import type { Project, TaskCard } from "../src/core/types.ts";
-import { buildBriefing, claudeTrustsFolder, contextWindowFor, SIGN_IN_REQUIRED, signInOn, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, SCRIPTED_SESSION_HOME, scriptedSessionDeps, type CoordinatorSessionDeps, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
+import { buildBriefing, claudeTrustsFolder, contextWindowFor, SIGN_IN_REQUIRED, signInOn, CoordinatorSessionHost, EVENT_BATCH_MS, EVENTS_HEADER, OWNER_MESSAGE_HEADER, CoordinatorSessionStore, SCRIPTED_SESSION_HOME, scriptedSessionDeps, type CoordinatorSessionDeps, type CoordinatorSessionRow, type CoordinatorSessionState } from "../src/services/coordinator-session.ts";
 
 // docs/SDD-coordinator-session.md §4.1, §6, card 1: the session host,
 // driven by the multi-turn stand-in claude. No model is called.
@@ -77,8 +77,11 @@ function setup(opts: { script?: unknown; deps?: Partial<CoordinatorSessionDeps>;
   const results: { workstreamId: string; result: string }[] = [];
   const states: CoordinatorSessionState[] = [];
   host.subscribe((e) => {
-    if (e.kind === "state") states.push(e.row.state);
-    else if ((e.message as { type?: string }).type === "result") results.push({ workstreamId: e.workstreamId, result: (e.message as { result: string }).result });
+    // The transitions: a state event also comes for any other change of
+    // the row (spend, context), with the state unchanged.
+    if (e.kind === "state") {
+      if (states[states.length - 1] !== e.row.state) states.push(e.row.state);
+    } else if ((e.message as { type?: string }).type === "result") results.push({ workstreamId: e.workstreamId, result: (e.message as { result: string }).result });
   });
   const log = (): LogEntry[] => (existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as LogEntry) : []);
   const spawns = () => log().filter((e) => e.event === "spawn");
@@ -400,6 +403,22 @@ describe("mode, fallback and limits (card 6)", () => {
     none.store.update(none.ws.id, { state: "idle", sessionId: "s1" });
     expect(none.host.judgment(none.ws.id)).toEqual({ runsOn: "cards", reason: "no claude-cli harness is free" });
     expect(none.host.inUse(none.ws.id)).toBe(false);
+  });
+
+  test("each turn's spend and context reach the window, though the state stays live", async () => {
+    const t = setup();
+    const rows: CoordinatorSessionRow[] = [];
+    t.host.subscribe((e) => {
+      if (e.kind === "state") rows.push(e.row);
+    });
+    await t.host.send(t.ws.id, "one");
+    await waitFor(() => t.results.length === 2, 5000, "briefing and one");
+    const last = rows[rows.length - 1]!;
+    expect(last.state).toBe("live");
+    expect(last.spendTodayUsd).toBeCloseTo(0.02, 6);
+    expect(last.contextTokens).toBe(2000);
+    // One "Session live" line in the chat, not one per turn.
+    expect(t.states).toEqual(["starting", "live"]);
   });
 
   test("the spend cap: reached, the session stops for the day, cards take over with an owner task; it's back after UTC midnight", async () => {

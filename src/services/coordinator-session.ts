@@ -767,12 +767,13 @@ export class CoordinatorSessionHost {
   }
 
   private setRow(workstreamId: string, patch: Partial<Omit<CoordinatorSessionRow, "workstreamId">>): CoordinatorSessionRow {
-    const before = this.deps.store.get(workstreamId)?.state;
+    const prev = this.deps.store.get(workstreamId);
     const row = this.deps.store.update(workstreamId, patch);
-    if (row.state !== before) {
-      this.record(workstreamId, { kind: "system", text: `Session ${row.state}${row.lastError && (row.state === "failed" || row.state === "starting" || row.state === "stopped") ? `: ${row.lastError}` : ""}`, data: { state: row.state } });
-      this.emit({ workstreamId, kind: "state", row });
-    }
+    // A new state is a line in the chat. Any change to the row (spend and
+    // context after each turn, the Remote Control link) goes to the window,
+    // whose header reads them from these events.
+    if (row.state !== prev?.state) this.record(workstreamId, { kind: "system", text: `Session ${row.state}${row.lastError && (row.state === "failed" || row.state === "starting" || row.state === "stopped") ? `: ${row.lastError}` : ""}`, data: { state: row.state } });
+    if (JSON.stringify(row) !== JSON.stringify(prev)) this.emit({ workstreamId, kind: "state", row });
     return row;
   }
 
