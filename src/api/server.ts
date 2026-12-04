@@ -145,7 +145,7 @@ import { OwnerTaskStore, ownerTaskError, type NewOwnerTask, type OwnerTaskStatus
 import { isLoopback, resolveBind } from "../core/bind.ts";
 import { harnessLimitTask, type HarnessLimitEvent } from "../core/harness-limit.ts";
 import { describeProposal } from "../services/proposal.ts";
-import { workstreamPolicyChanges } from "../services/workstreams.ts";
+import { coordinatorHostOf, workstreamPolicyChanges } from "../services/workstreams.ts";
 import { authMode, IdentityStore } from "../services/identity.ts";
 import { callerOf, principalOf, withIdentityRoutes, withSignIn } from "./sign-in.ts";
 import { wasPermitted, withPermissions } from "./permission-door.ts";
@@ -826,6 +826,9 @@ export function createApp(
       : undefined);
   // The controls and the transcript need the real host, not a stand-in inbox.
   const sessionHost = coordinatorSession instanceof CoordinatorSessionHost ? coordinatorSession : undefined;
+  // docs/SDD-coordinator-tmux.md §4.1: tmux sessions outlive the board;
+  // this one picks up every one still running (no tmux call without any).
+  void sessionHost?.reconnect();
   const sessionTranscript = opts.coordinatorSessionDeps?.transcript ?? coordinatorTranscript;
   // Red checks on a workstream card's PR start a triage-red decision card
   // (docs/SDD-coordinator.md §4.4), once per head (the event id), or,
@@ -1983,6 +1986,12 @@ export function createApp(
           // to cards stops a running session; to session starts nothing
           // until the window's Restart (or the start route).
           if (sessionHost && check.input.coordinator?.mode === "cards" && ws.coordinator?.mode === "session") await sessionHost.stop(ws.id);
+          // {coordinator: {host}} (docs/SDD-coordinator-tmux.md §5): a
+          // running session moves to the new host, resuming its conversation.
+          else if (sessionHost && check.input.coordinator?.host !== undefined && coordinatorHostOf(r.workstream) !== coordinatorHostOf(ws) && sessionHost.isRunning(ws.id)) {
+            const moved = await sessionHost.restart(ws.id);
+            if (!moved.ok) return json({ ...r.workstream, sessionRestartError: moved.error });
+          }
           return json(r.workstream);
         }
         if (seg.length === 2 && req.method === "DELETE") {
