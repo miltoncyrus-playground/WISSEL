@@ -47,7 +47,8 @@ import { LessonDecisions, lessonsForFiles, parseLessons, proposals, ruleText } f
 import { importItems, parseItems, type ImportBody, type ImportReport } from "../services/import.ts";
 import { isForward, loadChatConfig, moveComment, slackAdapter, ticketStage, TrackerState, transitionFor, workCards, type ChatAdapter, type TicketStage } from "../services/tracker-rules.ts";
 import { ChannelOutbox, channelMessageError, docScribeAdapter, flushChannel, type ChannelAdapter, type ChannelMessage } from "../services/channel.ts";
-import { DECISION_LABEL, DecisionStore, decisionBrief, IMPLEMENTED_KINDS, plannedLabels, type DecisionOutput, type ImplementedKind } from "../services/decisions.ts";
+import { DECISION_LABEL, DecisionStore, decisionBrief, IMPLEMENTED_KINDS, plannedLabels, type DecisionOutput, type ImplementedKind, type PlannedCard } from "../services/decisions.ts";
+import { startPlan } from "../services/plan-start.ts";
 import { ACTION_KINDS, workstreamCheck, WorkstreamStore, type Workstream, type WorkstreamInput } from "../services/workstreams.ts";
 import { DEFAULT_HARD_LIMITS, GateLog, loadHardLimits, type Duty, type HardLimits } from "../services/policy-gate.ts";
 import { DUTIES, DutyStore, shadowReport } from "../services/duties.ts";
@@ -1119,15 +1120,32 @@ export function createApp(
               const sourceCardId = typeof a.payload?.sourceCardId === "string" ? a.payload.sourceCardId : undefined;
               if (out.kind === "plan-batch") {
                 const project = a.projectId ? (await projects.list()).find((x) => x.id === a.projectId) : undefined;
-                const results: string[] = [];
                 // Plans start unless held (§4.14): each card waits a few
                 // minutes, shown in the coordinator window with Hold.
                 const startsAt = planStartsAt(new Date(), planHoldMinutes(timerSetting));
-                for (const c of out.cards) {
-                  const r = await executor!.execute({ kind: "card.start", workstreamId: a.workstreamId, ...(a.projectId ? { projectId: a.projectId } : {}), payload: { card: { title: c.title, body: c.body, labels: plannedLabels(c.labels), ...(project ? { repo: project.path } : {}), ...(c.key ? { key: c.key } : {}), ...(c.files ? { files: c.files } : {}), ...(c.waitsFor ? { waitsFor: c.waitsFor } : {}), ...(c.tier ? { review: { tier: c.tier } } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
-                  results.push(`${c.key ?? c.title}: ${r.status}`);
+                // In order, with each sibling key a card waits for turned
+                // into card-done on that sibling's new card (plan-start.ts).
+                const lines = await startPlan(out.cards, async (pc, waitsFor) => {
+                  const c = pc as PlannedCard;
+                  const r = await executor!.execute({ kind: "card.start", workstreamId: a.workstreamId, ...(a.projectId ? { projectId: a.projectId } : {}), payload: { card: { title: c.title, body: c.body, labels: plannedLabels(c.labels), ...(project ? { repo: project.path } : {}), ...(c.key ? { key: c.key } : {}), ...(c.files ? { files: c.files } : {}), ...(waitsFor ? { waitsFor } : {}), ...(c.tier ? { review: { tier: c.tier } } : {}), ...(startsAt ? { notBefore: startsAt } : {}) } } });
+                  if (r.status === "done") {
+                    const id = /started card ([0-9a-f-]{36})/.exec(r.detail)?.[1];
+                    return id ? { ok: true, id } : { ok: false, error: `started, but its id is not in "${r.detail}"` };
+                  }
+                  return { ok: false, error: r.status === "failed" ? r.error : `card start was ${r.status}` };
+                });
+                const missed = lines.filter((l) => !l.ok);
+                // A plan that started only in part says so where the owner
+                // looks, not only in the decision's result line.
+                if (missed.length && ownerTasks) {
+                  const ws = workstreams.get(a.workstreamId);
+                  await ownerTasks.create({
+                    title: `Plan started in part: ${missed.length} of ${lines.length} card(s) in ${ws?.name ?? a.workstreamId}`,
+                    why: missed.map((l) => `${l.key ?? l.title}: ${l.error}`).join("\n").slice(0, 3000),
+                    steps: ["Start the missing cards by hand, or run plan-batch again", "Press Done"],
+                  }).catch((e) => console.error(`plan-batch: owner task failed: ${(e as Error).message}`));
                 }
-                return `planned ${out.cards.length} card(s): ${results.join("; ")}`;
+                return `planned ${out.cards.length} card(s): ${lines.map((l) => `${l.key ?? l.title}: ${l.ok ? "done" : `failed (${l.error})`}`).join("; ")}`;
               }
               if (out.kind === "decide-default") {
                 const d = decisions!.add({ workstreamId: a.workstreamId, text: out.text, alternative: out.alternative, lean: out.lean, by: "wissel", ...(sourceCardId ? { sourceCardId } : {}) });
