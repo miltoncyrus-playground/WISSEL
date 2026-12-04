@@ -26,7 +26,7 @@ const SERVER_WRITES: [string, string][] = [
   ["POST", "/workstreams"], ["PATCH", "/workstreams/w1"], ["DELETE", "/workstreams/w1"], ["POST", "/workstreams/w1/projects/p1/role"], ["POST", "/workstreams/w1/duties/claims"],
   ...["import", "digest", "actions"].map((a): [string, string] => ["POST", `/workstreams/w1/${a}`]),
   ["POST", "/workstreams/w1/owner-comments/read"], ["POST", "/workstreams/w1/channel/flush"], ["POST", "/workstreams/w1/decisions/start"], ["POST", "/workstreams/w1/session/messages"],
-  ...["start", "stop", "restart"].map((a): [string, string] => ["POST", `/workstreams/w1/session/${a}`]),
+  ...["start", "stop", "restart", "hook"].map((a): [string, string] => ["POST", `/workstreams/w1/session/${a}`]),
   ["POST", "/decisions/d1/flip"], ["POST", "/inbox"], ["POST", "/lessons/k1/approve"], ["POST", "/lessons/k1/reject"],
   ["POST", "/admin/shadow"], ["POST", "/admin/restart-when-idle"], ["DELETE", "/admin/restart-when-idle"], ["POST", "/admin/pr-watch"],
   ["POST", "/settings/orchestrator"], ["DELETE", "/settings/orchestrator"],
@@ -39,7 +39,7 @@ describe("the route table", () => {
     const missing = SERVER_WRITES.filter(([m, p]) => !matchRoute(m, p)).map(([m, p]) => `${m} ${p}`);
     expect(missing).toEqual([]);
     for (const rule of WRITE_ROUTES) {
-      expect(rule.needs === "self" || (rule.needs.length > 0 && rule.needs.every((p) => (PERMISSIONS as readonly string[]).includes(p)))).toBe(true);
+      expect(rule.needs === "self" || rule.needs === "service" || (rule.needs.length > 0 && rule.needs.every((p) => (PERMISSIONS as readonly string[]).includes(p)))).toBe(true);
     }
   });
 

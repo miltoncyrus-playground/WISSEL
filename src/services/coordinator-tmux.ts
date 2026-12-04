@@ -11,7 +11,7 @@
 // state, and the hooks that say when a turn starts and ends.
 //
 // Lifecycle (§4.1):
-// - starting -> live on the first Stop hook (hook(), which card 2's
+// - starting -> live on the first Stop hook (hook(), which
 //   POST /workstreams/:id/session/hook calls); a resumed session, which has
 //   no first turn to answer, goes live on its SessionStart.
 // - No idle exit: an idle interactive session costs nothing.
@@ -220,14 +220,59 @@ export interface SessionHookInput {
   [key: string]: unknown;
 }
 
+/** What the hook route answers claude with (its stdout), or why it refused. */
+export type HookOutcome = { ok: true; output: Record<string, unknown> } | { ok: false; error: string };
+
+/** How long claude waits for one hook command, in seconds. */
+export const HOOK_TIMEOUT_S = 30;
+/** The hooks the settings file sets (§4.2). */
+export const SESSION_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] as const;
+
+const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * The settings file for --settings (§4.2): each hook is a command that
+ * posts claude's hook input to POST <board>/workstreams/<id>/session/hook
+ * and prints the answer, which claude reads as the hook's output. The
+ * token is $WISSEL_TOKEN from the pane's env (set with -e), never written
+ * here. PreToolUse fails closed: a board that doesn't answer denies the
+ * tool (exit 2), so nothing waits at a permission prompt.
+ */
+export function hooksSettingsFor(boardUrl: string, workstreamId: string): { hooks: Record<string, unknown[]> } {
+  const url = `${boardUrl.replace(/\/$/, "")}/workstreams/${encodeURIComponent(workstreamId)}/session/hook`;
+  const curl = `curl -sS -f --max-time ${HOOK_TIMEOUT_S - 5} -X POST -H "Authorization: Bearer $WISSEL_TOKEN" -H 'Content-Type: application/json' --data-binary @- ${shQuote(url)}`;
+  const failClosed = `${curl} || { echo "the Wissel board did not answer the PreToolUse hook, so the tool is denied" >&2; exit 2; }`;
+  const hook = (command: string) => ({ type: "command", command, timeout: HOOK_TIMEOUT_S });
+  return {
+    hooks: Object.fromEntries(SESSION_HOOK_EVENTS.map((e) => [e, [e === "PreToolUse" ? { matcher: "*", hooks: [hook(failClosed)] } : { hooks: [hook(curl)] }]])),
+  };
+}
+
+/** Whether `tool` is one of COORDINATOR_ALLOWED_TOOLS (names, or prefixes
+ *  ending in "*", split by commas or spaces). */
+export function coordinatorToolAllowed(tool: string, allowed: string = COORDINATOR_ALLOWED_TOOLS): boolean {
+  return allowed
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .some((p) => (p.endsWith("*") ? tool.startsWith(p.slice(0, -1)) : tool === p));
+}
+
+/** claude's PreToolUse output that denies the call, with `reason` shown to
+ *  the model. */
+export const preToolUseDeny = (reason: string): Record<string, unknown> => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } });
+
 /** The tmux host's own settings, beside CoordinatorSessionDeps. */
 export interface TmuxHostOptions extends TmuxOptions {
   /** Default PANE_POLL_MS. */
   pollMs?: number;
   /** Default EXIT_WAIT_MS. */
   exitWaitMs?: number;
-  /** The settings JSON passed with --settings: the hooks (card 2). Default
-   *  none, so until card 2 nothing tells the host a turn ended. */
+  /** The board the hooks post to: http://127.0.0.1:<port>. With it the
+   *  settings file is hooksSettingsFor(boardUrl); without it (and without
+   *  hooksSettings) the file sets no hooks. */
+  boardUrl?: string;
+  /** The settings JSON passed with --settings, instead of the hooks
+   *  boardUrl gives. Tests use it. */
   hooksSettings?: (ws: Workstream, folder: string) => Record<string, unknown>;
 }
 
@@ -344,7 +389,8 @@ export class TmuxSessionHost {
     const mcpConfig = join(folder, MCP_CONFIG_FILE);
     await writeFile(mcpConfig, `${JSON.stringify(mcpConfigFor(this.ctx.deps.mcpServerCommand ?? [process.execPath, "run", MCP_SERVER_PATH]), null, 2)}\n`);
     const hooksFile = join(folder, HOOKS_FILE);
-    await writeFile(hooksFile, `${JSON.stringify(this.opts.hooksSettings?.(ws, folder) ?? {}, null, 2)}\n`);
+    const settings = this.opts.hooksSettings?.(ws, folder) ?? (this.opts.boardUrl ? hooksSettingsFor(this.opts.boardUrl, id) : {});
+    await writeFile(hooksFile, `${JSON.stringify(settings, null, 2)}\n`);
 
     const creds = this.ctx.deps.credentials?.(ws);
     if (creds && !creds.ok) {
@@ -508,23 +554,33 @@ export class TmuxSessionHost {
   }
 
   /**
-   * One hook from the session (card 2's route calls this). SessionStart
-   * records the session id and transcript path; UserPromptSubmit marks a
-   * turn running; Stop marks it ended, takes starting to live, and lets
-   * queued input in. Others are card 2's (PreToolUse).
+   * One hook from the session (POST /workstreams/:id/session/hook calls
+   * this; the route answers PreToolUse itself, through the gate).
+   * SessionStart records the session id and transcript path, and refuses
+   * a session id that isn't the one it was started with (--session-id or
+   * --resume); UserPromptSubmit marks a turn running; Stop marks it ended,
+   * takes starting to live, and lets queued input in. A hook from a
+   * session this board doesn't run is ignored.
    */
-  async hook(workstreamId: string, input: SessionHookInput): Promise<void> {
+  async hook(workstreamId: string, input: SessionHookInput): Promise<HookOutcome> {
+    const ok: HookOutcome = { ok: true, output: {} };
     const live = this.live.get(workstreamId);
-    if (!live || live.stopping) return;
+    if (!live || live.stopping) return ok;
     const row = this.ctx.row(workstreamId);
     switch (input.hook_event_name) {
       case "SessionStart": {
+        const sessionId = typeof input.session_id === "string" && input.session_id ? input.session_id : undefined;
+        if (sessionId && row.sessionId && sessionId !== row.sessionId) {
+          const error = `SessionStart reports session ${sessionId}, not ${row.sessionId}, the one it was started with; its session id and transcript path are not recorded`;
+          this.ctx.log(`coordinator session ${live.ws.name}: ${error}`);
+          this.ctx.record(workstreamId, { kind: "system", text: error });
+          return { ok: false, error };
+        }
         this.ctx.setRow(workstreamId, {
-          ...(typeof input.session_id === "string" && input.session_id ? { sessionId: input.session_id } : {}),
+          ...(sessionId ? { sessionId } : {}),
           ...(typeof input.transcript_path === "string" && input.transcript_path ? { transcriptPath: input.transcript_path } : {}),
           ...(live.resumed && row.state === "starting" ? { state: "live" as const, busy: false } : {}),
         });
-        if (typeof input.session_id === "string" && row.sessionId && input.session_id !== row.sessionId) this.ctx.log(`coordinator session ${live.ws.name}: SessionStart reports session ${input.session_id}, not ${row.sessionId}`);
         break;
       }
       case "UserPromptSubmit":
@@ -535,9 +591,10 @@ export class TmuxSessionHost {
         this.ctx.setRow(workstreamId, { busy: false, state: "live", lastTurnAt: this.ctx.clock().toISOString() });
         break;
       default:
-        return;
+        return ok;
     }
     await this.pump(workstreamId);
+    return ok;
   }
 
   /** Pastes what is queued as one turn, when live and not busy. Card 3
