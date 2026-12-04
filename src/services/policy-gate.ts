@@ -24,7 +24,9 @@
 // - arming a PR whose base isn't the main branch, or with a failing
 //   check;
 // - writing to a repo listed read-only;
-// - posting anywhere but the workstream's own channel and chat.
+// - posting anywhere but the workstream's own channel and chat;
+// - the coordinator session calling a tool outside its own (Wissel's
+//   tools): it doesn't run Bash, edit files or call gh, whoever asks.
 //
 // Every evaluation is written to an append-only gate log.
 import type { Database } from "bun:sqlite";
@@ -37,10 +39,14 @@ export type Duty = "status" | "host" | "landing" | "review" | "channel-read" | "
 export type GateVerdict = "allow" | "ask-owner" | "ask-decider" | "deny" | "queue";
 
 /** What the coordinator wants to do. `decision` is a decision card's
- *  outcome being acted on. */
+ *  outcome being acted on. `session.tool` is a tool the coordinator
+ *  session tried to call outside its own (docs/SDD-coordinator-tmux.md
+ *  §4.2), proposed here by its PreToolUse hook. */
 export interface GateAction {
-  kind: ActionKind | "decision";
+  kind: ActionKind | "decision" | "session.tool";
   decisionKind?: DecisionKind;
+  /** session.tool: the tool and its input (cut short). */
+  tool?: { name: string; input?: string };
   /** For channel.post: claim, release, ready-to-merge, question, answer,
    *  decision, status, handover. */
   message?: string;
@@ -104,6 +110,7 @@ function matches(value: string | undefined, patterns: string[]): boolean {
 
 /** Rule 1: the first hard limit the action hits, or undefined. */
 export function hardLimitHit(a: GateAction, ctx: Pick<GateContext, "hardLimits" | "mainBranch" | "channels">): string | undefined {
+  if (a.kind === "session.tool") return `${a.tool?.name ?? "the tool"} is not one of the coordinator session's tools; it acts only through Wissel's tools (propose_action, ask_owner, ...)`;
   const t = a.target ?? {};
   const prod = ctx.hardLimits.production;
   if (matches(t.account, prod.accounts) || matches(t.cluster, prod.clusters) || matches(t.host, prod.hosts)) return "a production target";

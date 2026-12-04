@@ -209,7 +209,10 @@ export const isCoordinatorPrincipal = (principalId: string) => principalId.start
 /** What a coordinator token reaches. Its grants are its workstream's
  *  role, read through the gate: it reads the board, and its one write is
  *  `POST /workstreams/<its own>/actions`, where the gate decides each
- *  action by that role. It never reaches members, grants, tokens, the
+ *  action by that role. Its session's hooks post to
+ *  `POST /workstreams/<its own>/session/hook` (docs/SDD-coordinator-tmux.md
+ *  §4.2), which only reports a turn and asks the gate about a tool, so it
+ *  is not a second way to act. It never reaches members, grants, tokens, the
  *  host, settings, harnesses or the audit log (identity SDD §6:
  *  host.admin and member.manage are never the coordinator's), so nothing
  *  a fenced PR body says can change a role, a grant or a setting. */
@@ -221,7 +224,7 @@ export function coordinatorReaches(method: string, pathname: string, workstreamI
       return "\u0000";
     }
   });
-  if (method === "POST") return p.length === 3 && p[0] === "workstreams" && p[1] === workstreamId && p[2] === "actions";
+  if (method === "POST") return p[0] === "workstreams" && p[1] === workstreamId && ((p.length === 3 && p[2] === "actions") || (p.length === 4 && p[2] === "session" && p[3] === "hook"));
   if (method !== "GET" && method !== "HEAD") return false;
   if (pathname === "/me") return true;
   if (p[0] === "tasks") return p.length >= 1 && p.length <= 3;
@@ -241,12 +244,15 @@ export interface RouteRule {
   /** Path segments; `*` matches any one segment. */
   path: string;
   /** Every one of these is needed. `self` routes need only a signed-in
-   *  principal: they act on the caller's own things. */
-  needs: Permission[] | "self";
+   *  principal: they act on the caller's own things. `service` routes are
+   *  a coordinator session's own: only the `service` principal of the
+   *  workstream in the path (its coordinator token) may call them, and no
+   *  grant, not even the owner's, stands in for it. */
+  needs: Permission[] | "self" | "service";
   place: PlaceFrom;
 }
 
-const r = (method: string, path: string, needs: Permission[] | "self", place: PlaceFrom = "instance"): RouteRule => ({ method, path, needs, place });
+const r = (method: string, path: string, needs: Permission[] | "self" | "service", place: PlaceFrom = "instance"): RouteRule => ({ method, path, needs, place });
 
 /** Every write route, with what it needs. A write that matches none is
  *  refused to everyone but the owner: a route nobody declared isn't
@@ -336,6 +342,9 @@ export const WRITE_ROUTES: RouteRule[] = [
   r("POST", "/workstreams/*/session/start", ["policy.edit"], "workstream"),
   r("POST", "/workstreams/*/session/stop", ["policy.edit"], "workstream"),
   r("POST", "/workstreams/*/session/restart", ["policy.edit"], "workstream"),
+  // The tmux session's hooks (docs/SDD-coordinator-tmux.md §4.2): that
+  // workstream's coordinator token only.
+  r("POST", "/workstreams/*/session/hook", "service", "workstream"),
   r("POST", "/decisions/*/flip", ["policy.edit"]),
   r("POST", "/inbox", ["card.create"]),
   r("POST", "/lessons/*/approve", ["policy.edit"]),
@@ -374,7 +383,7 @@ export function matchRoute(method: string, pathname: string, table: RouteRule[] 
   });
 }
 
-export type Requirement = { needs: Permission[] | "self" | "owner"; place: PlaceFrom; rule?: RouteRule };
+export type Requirement = { needs: Permission[] | "self" | "service" | "owner"; place: PlaceFrom; rule?: RouteRule };
 
 /** What a request needs. An undeclared write needs the owner. */
 export function requirementFor(method: string, pathname: string): Requirement {
