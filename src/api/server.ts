@@ -40,6 +40,8 @@ import { HostGuard, readHost, thresholdsFromEnv, hostGuardOn } from "../services
 import { PR_WATCH_INTERVAL_MS, PrWatcher } from "../services/pr-watcher.ts";
 import { MERGE_FORWARD_LABEL, mergeForward } from "../services/merge-forward.ts";
 import { ConflictResume } from "../services/conflict-resume.ts";
+import { ConflictClose } from "../services/conflict-close.ts";
+import { StallWatch } from "../services/stall-watch.ts";
 import { docCommentReader, readOwnerComments, type CommentReader } from "../services/owner-comments.ts";
 import { isHeld, holdCard, planHoldMinutes, planStartsAt, plannedCards, releaseCard } from "../services/plan-hold.ts";
 import { buildDigest, DigestRuns, dueDigests } from "../services/digests.ts";
@@ -993,8 +995,28 @@ export function createApp(
           },
         })
       : undefined);
+  // A conflict card closes itself once its work has landed, and the stall
+  // watch tells someone about a card nothing has moved for
+  // (docs/SDD-first-users.md §3.5). Both run on the PR watcher's clock.
+  const conflictClose = new ConflictClose({ board: board as Board, runner: mergeContext.runner });
+  // The orchestrator is made further down; until then no card waits on a harness.
+  let harnessWaitOf: (id: string) => string | undefined = () => undefined;
+  const stallWatch = new StallWatch({
+    cards: () => board.list(),
+    stallAfterMinutes: () => timerSetting("stallAfterMinutes"),
+    unmetCondition: (card, byId) => conditionChecker.firstUnmet(card.waitsFor ?? [], byId, (t) => resolveLiveTip(t, byId)),
+    harnessWait: (id) => harnessWaitOf(id),
+    activity: async (card) => (await board.getResult(card.id))?.finishedAt,
+  });
+  board.events?.on("event", (e: BoardEvent) => {
+    if ("task" in e) stallWatch.touch(e.task.id);
+    else if (e.type === "task.archived") for (const t of e.tasks) stallWatch.touch(t.id);
+    else if (e.type === "task.result") stallWatch.touch(e.result.taskId);
+    else if (e.type === "task.decided") stallWatch.touch(e.decision.taskId);
+  });
   const prWatcher = new PrWatcher({
     cards: () => board.list(),
+    closeConflicts: () => conflictClose.tick(),
     setPullRequest: (id, pr) => board.setPullRequest(id, pr),
     runner: opts.prWatchRunner ?? runViaBun,
     mainBranchFor: async (repo) => {
@@ -1014,11 +1036,12 @@ export function createApp(
   // An auto-merge that conflicted, with no PR yet, merges again once its
   // conflict integrator has finished (src/services/conflict-resume.ts).
   // Runs on the PR watcher's clock.
-  const conflictResume = new ConflictResume({ board: board as Board, registry, merge: mergeContext });
+  const conflictResume = new ConflictResume({ board: board as Board, registry, merge: mergeContext, conflictClose });
   timers.prWatch = restartable(
     everyInterval(() => {
       void prWatcher.tick().catch((e) => console.error(`pr watcher: ${(e as Error).message}`));
       void conflictResume.tick().catch((e) => console.error(`conflict resume: ${(e as Error).message}`));
+      void stallWatch.tick().catch((e) => console.error(`stall watch: ${(e as Error).message}`));
     }),
     PR_WATCH_INTERVAL_MS,
     "prWatch",
@@ -1325,11 +1348,12 @@ export function createApp(
   }
   const needsYouOpts: NeedsYouOptions = {
     ownerTaskFor: (cardId) => ownerTasks?.byCard(cardId),
+    raised: (cardId) => conflictClose.raised.get(cardId) ?? stallWatch.lineFor(cardId),
     async worktreeChanged(task, worktree) {
-      const key = `${worktree.path}\0${task.mergeTarget ?? ""}`;
+      const key = `${worktree.path}\0${task.mergeTarget ?? ""}\0${worktree.base ?? ""}`;
       const hit = worktreeChangedCache.get(key);
       if (hit && Date.now() - hit.at < 30_000) return hit.value;
-      const value = await worktreeHasChanges(mergeContext.runner, worktree.path, task.mergeTarget);
+      const value = await worktreeHasChanges(mergeContext.runner, worktree.path, task.mergeTarget, worktree.base);
       worktreeChangedCache.set(key, { at: Date.now(), value });
       return value;
     },
@@ -1466,6 +1490,7 @@ export function createApp(
         resumePipelineStep(board as Board, registry, task, { executors: manualExecutors, pipelines, harnesses, telemetry, memoryPath: opts.memoryPath }),
     },
   );
+  harnessWaitOf = (id) => orchestrator.harnessWait(id);
   // Unconditional — cleanup of existing state, not automation of new
   // work, so it runs even when WISSEL_ORCHESTRATOR is off. Every task
   // found at "running" here is a crash/restart orphan (see

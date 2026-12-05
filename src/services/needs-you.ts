@@ -25,6 +25,11 @@ import { cardHref } from "./feed.ts";
  *   review        review (no worktree)                            human
  *   failed                                                        human
  *   no-match                                                      human
+ *
+ * A watcher can raise a line of its own (NeedsYouOptions.raised,
+ * withRaised): conflict-landed, a conflict card whose source landed but
+ * which holds commits of its own, replaces the derived line; stalled
+ * (stall-watch.ts) shows only where no derived line asks a human.
  */
 
 export interface NeedsYouContext {
@@ -351,6 +356,39 @@ export interface NeedsYouOptions {
   /** The owner task a card stands for (src/services/owner-tasks.ts), if
    *  any. An open one shows in Needs a human with its own why and steps. */
   ownerTaskFor?(cardId: string): Pick<OwnerTask, "id" | "why" | "steps" | "status" | "check" | "blocks"> | undefined;
+  /** A line a watcher raised for the card (RaisedLines): a conflict card
+   *  whose source landed (conflict-close.ts), or a stall (stall-watch.ts). */
+  raised?(cardId: string): NeedsYou | undefined;
+}
+
+/** Needs-you lines raised by a watcher rather than derived from the card,
+ *  one per card, keyed by card id. In memory: each watcher raises its
+ *  lines again on its next look after a restart. */
+export class RaisedLines {
+  private readonly lines = new Map<string, NeedsYou>();
+  get(cardId: string): NeedsYou | undefined {
+    return this.lines.get(cardId);
+  }
+  set(cardId: string, line: NeedsYou): void {
+    this.lines.set(cardId, line);
+  }
+  /** true when there was a line to clear. */
+  clear(cardId: string): boolean {
+    return this.lines.delete(cardId);
+  }
+  ids(): string[] {
+    return [...this.lines.keys()];
+  }
+}
+
+/** Which line a card shows when a watcher raised one too. A stall line
+ *  only fills a gap: a derived line that already asks a human wins, since
+ *  someone is told either way. Any other raised line is more specific than
+ *  what the card's status alone says, so it wins. */
+export function withRaised(derived: NeedsYou | undefined, raised: NeedsYou | undefined): NeedsYou | undefined {
+  if (!raised) return derived;
+  if (raised.kind === "stalled" && derived?.lane === "human") return derived;
+  return raised;
 }
 
 /** Needs a human for an open owner task: its why, its steps as the
@@ -409,7 +447,8 @@ export async function needsYouFor(
       out.set(task.id, ownerTaskNeedsYou(owner));
       continue;
     }
-    const ny = deriveNeedsYou(task, { byId, hasWorktree, ...extra });
+    const raised = !task.archivedAt && !task.supersededBy ? opts.raised?.(task.id) : undefined;
+    const ny = withRaised(deriveNeedsYou(task, { byId, hasWorktree, ...extra }), raised);
     if (ny) out.set(task.id, ny);
   }
   return out;

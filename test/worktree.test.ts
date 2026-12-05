@@ -11,7 +11,9 @@ import {
   parseOverwrittenFiles,
   parsePorcelainZ,
   removeTaskWorktree,
+  worktreeHasChanges,
 } from "../src/services/worktree.ts";
+import { runViaBun } from "../src/executors/claude-cli.ts";
 import { parseMergeSubject } from "../src/services/wissel-digest.ts";
 import type { TaskCard } from "../src/core/types.ts";
 
@@ -373,5 +375,55 @@ test("linkNodeModules links nested packages' node_modules too, never clobbering 
   } finally {
     await rm(repo, { recursive: true, force: true });
     await rm(wt, { recursive: true, force: true });
+  }
+});
+
+// Close without a merge target (docs/SDD-first-users.md §3.5): the card
+// of 2026-12-04 had no mergeTarget, so there was no base and Close gave up.
+test("worktreeHasChanges falls back to the recorded base, then the default branch, before giving up", async () => {
+  const home = await fakeHome();
+  const repo = join(home, "repo");
+  const git = async (cwd: string, ...args: string[]) => {
+    const r = await runViaBun(["git", ...args], { cwd });
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  try {
+    // A repo whose branch is neither main nor master, with no origin.
+    await git(home, "init", "-q", "-b", "trunk", repo);
+    await git(repo, "config", "user.email", "t@example.invalid");
+    await git(repo, "config", "user.name", "t");
+    writeFileSync(join(repo, "a.txt"), "a\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-q", "-m", "init");
+    const start = await git(repo, "rev-parse", "HEAD");
+
+    // createTaskWorktree records the commit it branched from.
+    const wt = await createTaskWorktree(repo, "card", { runner: runViaBun, homeDir: home });
+    if ("error" in wt) throw new Error(wt.error);
+    expect(wt.base).toBe(start);
+    // A later run reusing the worktree (a pushback) records the same base.
+    expect(await createTaskWorktree(repo, "card", { runner: runViaBun, homeDir: home })).toEqual(wt);
+
+    // No merge target, no recorded base, no default branch: can't tell.
+    expect(await worktreeHasChanges(runViaBun, wt.path, undefined)).toBeUndefined();
+    // The recorded base answers it.
+    expect(await worktreeHasChanges(runViaBun, wt.path, undefined, wt.base)).toBe(false);
+    // A merge target that no longer resolves falls through to it too.
+    expect(await worktreeHasChanges(runViaBun, wt.path, "gone-branch", wt.base)).toBe(false);
+
+    // Without a recorded base, origin's HEAD is the default branch.
+    await git(repo, "update-ref", "refs/remotes/origin/trunk", start);
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk");
+    expect(await worktreeHasChanges(runViaBun, wt.path, undefined)).toBe(false);
+
+    // A commit of the worktree's own counts against either.
+    writeFileSync(join(wt.path, "b.txt"), "b\n");
+    await git(wt.path, "add", "-A");
+    await git(wt.path, "commit", "-q", "-m", "own work");
+    expect(await worktreeHasChanges(runViaBun, wt.path, undefined, wt.base)).toBe(true);
+    expect(await worktreeHasChanges(runViaBun, wt.path, undefined)).toBe(true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });

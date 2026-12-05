@@ -147,7 +147,7 @@ export async function closeReport(board: Board, id: string, runner: CommandRunne
   if (task.status !== "review") return no(409, `task is ${task.status}, not review`);
   const result = await board.getResult(id);
   if (result?.worktree) {
-    const changed = await worktreeHasChanges(runner, result.worktree.path, task.mergeTarget);
+    const changed = await worktreeHasChanges(runner, result.worktree.path, task.mergeTarget, result.worktree.base);
     if (changed !== false) return no(409, changed ? "the worktree has changes: Merge or Discard it instead" : "can't tell whether the worktree is empty: Merge or Discard it instead");
     await removeTaskWorktree(task.repo!, result.worktree, runner);
   }

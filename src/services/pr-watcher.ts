@@ -115,6 +115,9 @@ export interface PrWatcherDeps {
    *  the card's watch is saved: it starts one merge-forward card, and
    *  re-runs it once its conflict integrator has finished. */
   onDirty?: (card: TaskCard) => Promise<unknown>;
+  /** Called at the end of every tick: closes conflict cards whose work
+   *  has landed (conflict-close.ts, docs/SDD-first-users.md §3.5). */
+  closeConflicts?: () => Promise<unknown>;
 }
 
 /** Cards whose PR is worth another look: not archived, not merged or
@@ -167,6 +170,8 @@ export class PrWatcher {
           await this.deps.onDirty({ ...card, pr: { ...pr, watch } }).catch((e) => (this.deps.log ?? console.log)(`pr watcher: merge forward for ${card.title} failed: ${(e as Error).message}`));
         }
       }
+      // A PR seen merged just now may have landed a conflict card's work.
+      await this.deps.closeConflicts?.().catch((e) => (this.deps.log ?? console.log)(`pr watcher: conflict close failed: ${(e as Error).message}`));
     } finally {
       this.running = false;
     }
