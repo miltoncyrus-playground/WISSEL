@@ -69,6 +69,8 @@ const BOARD_HTML_DEFAULT_SPECS: string[] = [
   "members.spec.ts",
   // Setup > Settings' board settings (board-settings.js) live in board.html.
   "settings.spec.ts",
+  // Setup > Checks (board-checks.js) lives in board.html.
+  "setup-checks.spec.ts",
 ];
 
 /** board.html itself (not its JS modules) also carries the header link
@@ -225,6 +227,18 @@ export const FILE_RULES: FileRule[] = [
       "board-settings.js/.d.ts is only Setup > Settings' board settings (docs/SDD-settings-tab.md §4.5). Verified (grep): initSettingsPage and loadSettingsPage are called only by board.html's setup/settings route, and only settings.spec.ts drives #settingsGroups.",
     match: (p) => p === "src/api/public/board-settings.js" || p === "src/api/public/board-settings.d.ts",
     resolve: () => ["settings.spec.ts"],
+  },
+  {
+    description:
+      "board-checks.js/.d.ts is only Setup > Checks (docs/SDD-first-users.md §3.2). Verified (grep): initChecksPage and loadChecksPage are called only by board.html's setup/checks route, and only setup-checks.spec.ts drives #checksList.",
+    match: (p) => p === "src/api/public/board-checks.js" || p === "src/api/public/board-checks.d.ts",
+    resolve: () => ["setup-checks.spec.ts"],
+  },
+  {
+    description:
+      "setup-checks.ts is GET /setup/checks' body (Setup > Checks), the doctor's and the start-up lines'; only setup-checks.spec.ts reads it through the board.",
+    match: (p) => p === "src/services/setup-checks.ts",
+    resolve: () => ["setup-checks.spec.ts"],
   },
   {
     description:

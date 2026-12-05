@@ -214,6 +214,15 @@ export class OwnerTaskStore {
     return { ok: true, task: await this.close(task, "dismissed") };
   }
 
+  /** Wissel saw the problem go away on its own (the setup checks' owner
+   *  task, src/services/setup-checks.ts): closes it as done, no check. */
+  async resolve(id: string): Promise<DoneOutcome> {
+    const task = this.get(id);
+    if (!task) return { ok: false, status: 404, error: "no such owner task" };
+    if (task.status !== "open") return { ok: false, status: 409, error: `owner task is already ${task.status}` };
+    return { ok: true, task: await this.close(task, "done") };
+  }
+
   private async close(task: OwnerTask, status: "done" | "dismissed"): Promise<OwnerTask> {
     this.db.run("UPDATE owner_tasks SET status = ?, closedAt = ? WHERE id = ?", [status, this.clock().toISOString(), task.id]);
     if (await this.board.get(task.cardId)) await this.board.move(task.cardId, "done");
