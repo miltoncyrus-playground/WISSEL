@@ -15,6 +15,7 @@ import { DEFAULT_TTS_URL, DEFAULT_TTS_VOICE } from "../executors/tts.ts";
 import { DEFAULT_STT_MODEL, DEFAULT_STT_URL } from "../services/stt.ts";
 import { DEFAULT_PLAN_HOLD_MINUTES } from "../services/plan-hold.ts";
 import { DEFAULT_THRESHOLDS } from "../services/host-guard.ts";
+import { DEFAULT_STALL_AFTER_MINUTES, MAX_STALL_AFTER_MINUTES, parseStallAfter } from "../services/stall-watch.ts";
 
 export type SettingGroup = "running" | "jobs" | "coordinator" | "audio";
 
@@ -72,6 +73,7 @@ export interface SettingValues {
   mergeHealth: boolean;
   mergeHealthIntervalHours: number;
   prWatch: boolean;
+  stallAfterMinutes: number;
   hostGuard: boolean;
   hostGuardLoadPerCore: number;
   hostGuardMinMemoryPct: number;
@@ -392,6 +394,18 @@ const DEFS: Defs = {
     parse: notZero,
     validate: boolean,
     applies: "timer",
+  },
+  stallAfterMinutes: {
+    key: "stallAfterMinutes",
+    group: "jobs",
+    label: "Stall watch (minutes)",
+    help: "Tells you about a card that has waited this long in review, pending review, ready or inbox with nothing changing; 0 turns it off. The variable also takes 2h, 90m or 1d.",
+    env: "WISSEL_STALL_AFTER",
+    default: DEFAULT_STALL_AFTER_MINUTES,
+    parse: parseStallAfter,
+    validate: (v) =>
+      isNum(v) && Number.isInteger(v) && v >= 0 && v <= MAX_STALL_AFTER_MINUTES ? ok(v) : no(`must be a whole number of minutes from 0 (off) to ${MAX_STALL_AFTER_MINUTES}`),
+    applies: "next-sweep",
   },
   hostGuard: {
     key: "hostGuard",

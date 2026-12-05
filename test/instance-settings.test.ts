@@ -5,6 +5,7 @@ import { InstanceSettings, envLockedError } from "../src/services/instance-setti
 import { autoMergeSwitchOn, reviewGuardOn } from "../src/core/orchestrator.ts";
 import { parallelHintOn } from "../src/core/prompt.ts";
 import { planHoldMinutes } from "../src/services/plan-hold.ts";
+import { stallAfterMinutes } from "../src/services/stall-watch.ts";
 import { thresholdsFromEnv } from "../src/services/host-guard.ts";
 
 // docs/SDD-settings-tab.md §5, registry and precedence.
@@ -30,6 +31,7 @@ const MOVES = [
   "WISSEL_MERGE_HEALTH",
   "WISSEL_MERGE_HEALTH_INTERVAL_HOURS",
   "WISSEL_PR_WATCH",
+  "WISSEL_STALL_AFTER",
   "WISSEL_HOST_GUARD",
   "WISSEL_HOST_GUARD_LOAD_PER_CORE",
   "WISSEL_HOST_GUARD_MIN_MEMORY_PCT",
@@ -142,6 +144,7 @@ const TODAY: Record<SettingKey, Today> = {
   mergeHealth: serverBool,
   mergeHealthIntervalHours: serverHours(1),
   prWatch: (raw) => raw !== "0",
+  stallAfterMinutes: (raw) => stallAfterMinutes({ WISSEL_STALL_AFTER: raw }),
   hostGuard: (raw) => raw === "1",
   hostGuardLoadPerCore: (raw) => thresholdsFromEnv({ WISSEL_HOST_GUARD_LOAD_PER_CORE: raw }).loadPerCore,
   hostGuardMinMemoryPct: (raw) => thresholdsFromEnv({ WISSEL_HOST_GUARD_MIN_MEMORY_PCT: raw }).minMemoryFreePct,
@@ -184,6 +187,7 @@ describe("parse matches today's reading", () => {
     expect(reviewGuardOn({})).toBe(settingDef("reviewGuard").default);
     expect(parallelHintOn({})).toBe(settingDef("parallelHint").default);
     expect(planHoldMinutes({})).toBe(settingDef("planHoldMinutes").default);
+    expect(stallAfterMinutes({})).toBe(settingDef("stallAfterMinutes").default);
     const t = thresholdsFromEnv({});
     expect([t.loadPerCore, t.minMemoryFreePct, t.minDiskFreeGb, t.minTempFreeGb]).toEqual([
       settingDef("hostGuardLoadPerCore").default,
@@ -220,6 +224,7 @@ Object.assign(BAD, {
   channelIntervalMs: [1, 59_999, -60_000, 60_000.5, "900000", null, 2 ** 31],
   channelReadMs: [1, 59_999, -1, "0", null, 2 ** 31],
   planHoldMinutes: [-1, 1441, 1.5, "10", null, Number.NaN],
+  stallAfterMinutes: [-1, 1.5, "2h", "120", null, Number.NaN, 30 * 24 * 60 + 1],
   ttsUrl: ["", "  ", "not a url", "ftp://host/x", "file:///etc/passwd", "javascript:alert(1)", 42, null],
   ttsVoice: ["", "   ", 42, null, "a\nb", "x".repeat(201)],
   sttUrl: ["", "127.0.0.1:8000", "ws://host", 42, null],

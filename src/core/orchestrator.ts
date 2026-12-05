@@ -1830,6 +1830,12 @@ export class Orchestrator {
    *  last logged. Used only to log once per task (per reason), not on
    *  every sweep. */
   private waitingForHarness = new Map<string, string>();
+
+  /** Why the sweep holds `taskId` for want of a harness, as last logged,
+   *  or undefined when it doesn't (the stall watch names it). */
+  harnessWait(taskId: string): string | undefined {
+    return this.waitingForHarness.get(taskId);
+  }
   /** Tasks held by an unmet start condition, and the one last logged. */
   private waitingForCondition = new Map<string, string>();
 
