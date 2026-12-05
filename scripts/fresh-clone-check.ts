@@ -13,8 +13,8 @@
  *    reports as signed in.
  * 4. Starts the board on a free port with WISSEL_ORCHESTRATOR=1 and waits
  *    for /health.
- * 5. Checks GET /setup/checks when the route exists: no line Missing; the
- *    sandbox may be a Warning, with a fix.
+ * 5. Checks GET /setup/checks: no line Missing; the sandbox may be a
+ *    Warning, with a fix.
  * 6. Creates a read-tier card on a throwaway git repo and waits up to 3
  *    minutes for it to finish.
  * 7. Stops the board and checks that it exited cleanly.
@@ -238,17 +238,13 @@ async function main(): Promise<number> {
     await waitFor("/health", HEALTH_TIMEOUT_MS, async () => ((await fetch(`${base}/health`)).ok ? true : undefined), alive);
     log("/health answered");
 
-    // 5. Setup checks, once the route exists (F2).
+    // 5. Setup checks: no line Missing, a sandbox Warning only with a fix.
     const checks = await fetch(`${base}/setup/checks`);
-    if (checks.status === 404) {
-      log("GET /setup/checks is not there yet; skipped");
-    } else {
-      if (!checks.ok) throw new CheckFailed(`GET /setup/checks answered ${checks.status}`);
-      const lines = await checks.json();
-      const problems = judgeSetupChecks(lines);
-      if (problems.length) throw new CheckFailed(`setup checks:\n  ${problems.join("\n  ")}`);
-      log(`setup checks: ${(lines as SetupCheckLine[]).map((l) => `${l.id}=${l.state}`).join(", ")}`);
-    }
+    if (!checks.ok) throw new CheckFailed(`GET /setup/checks answered ${checks.status}`);
+    const lines = await checks.json();
+    const problems = judgeSetupChecks(lines);
+    if (problems.length) throw new CheckFailed(`setup checks:\n  ${problems.join("\n  ")}`);
+    log(`setup checks: ${(lines as SetupCheckLine[]).map((l) => `${l.id}=${l.state}`).join(", ")}`);
 
     // 6. A read-tier card on the throwaway repo, finished within 3 minutes.
     const created = await fetch(`${base}/tasks`, {

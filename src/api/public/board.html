@@ -142,6 +142,18 @@
   .au-denied td { background: color-mix(in srgb, var(--critical) 8%, transparent); }
   .link-btn { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
   .muted { color: var(--ink-muted); }
+  /* Setup > Checks (board-checks.js). */
+  .ck-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .ck-row { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .ck-row:last-child { border-bottom: 0; }
+  .ck-head { font-size: 13.5px; }
+  .ck-state { display: inline-block; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+  .ck-missing .ck-state { border-color: var(--critical); color: var(--critical); }
+  .ck-warning .ck-state { border-color: var(--accent); }
+  .ck-detail, .ck-needs { margin: 4px 0 0; font-size: 12.5px; }
+  .ck-fix { margin: 6px 0 0; padding-left: 20px; font-size: 12px; }
+  .ck-fix code { word-break: break-all; }
+  .ck-error { color: var(--critical); min-height: 1em; }
   /* Setup > Settings' board settings (board-settings.js). */
   .st-rows { display: grid; }
   .st-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--line); }
@@ -1068,6 +1080,10 @@
       <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"/><circle cx="10" cy="4.5" r="1.5"/><circle cx="6" cy="11.5" r="1.5"/></svg></span>
       <span class="nav-label">Settings</span>
     </a>
+    <a class="nav-item" href="#/setup/checks" data-route="setup/checks" title="Checks">
+      <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.5 4.5l1.5 1.5 2.5-3M2.5 11l1.5 1.5 2.5-3"/><path d="M8.5 4.5h5M8.5 11h5"/></svg></span>
+      <span class="nav-label">Checks</span>
+    </a>
   </nav>
 
   <div class="main-col">
@@ -1445,6 +1461,20 @@
       <p class="mono" id="settingsVersion" style="margin: 0; padding: 14px 16px; font-size: 12px; color: var(--ink-2);">Loading…</p>
     </section>
   </section>
+
+  <!-- Setup > Checks (docs/SDD-first-users.md §3.2): the same list as
+       `bun run doctor`, drawn by src/api/public/board-checks.js. -->
+  <section id="checksPage" data-page hidden>
+    <p class="eyebrow">Checks</p>
+    <p class="lede" style="margin-top: -8px; margin-bottom: 20px;">What this machine has and lacks for Wissel to run, with the command that fixes each. <span class="mono">bun run doctor</span> prints the same list.</p>
+    <div class="ck-toolbar">
+      <button type="button" id="checksRunAgain">Run again</button>
+      <span class="muted" id="checksAt" aria-live="polite"></span>
+    </div>
+    <p id="checksSummary"></p>
+    <p class="ck-error" id="checksError" role="alert"></p>
+    <div id="checksList"></div>
+  </section>
   </main>
   </div>
 </div>
@@ -1817,6 +1847,7 @@
 <script src="/board-dock.js"></script>
 <script src="/board-members.js"></script>
 <script src="/board-settings.js"></script>
+<script src="/board-checks.js"></script>
 <script src="/board-news.js"></script>
 <script src="/board-schedules.js"></script>
 <script src="/board-work.js"></script>
@@ -7056,6 +7087,7 @@
     if (route === "setup/members") { initMembersPage(document); loadMembersPage(document); }
     if (route === "setup/settings") { initSettingsPage(document); loadSettingsPage(document); }
     if (route === "setup/audit") { initAuditPage(document); loadAuditPage(document); }
+    if (route === "setup/checks") { initChecksPage(document); loadChecksPage(document); }
     if (route === "pipelines") loadPipelinesPage();
     if (def.editor) showPipelineEditor(def, parsed.params || {}, !wasEditor);
     runCanvasId = route === RUN_CANVAS_ROUTE ? parsed.params.runId : null;

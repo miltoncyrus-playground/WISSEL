@@ -80,11 +80,11 @@ EOF
 sudo systemctl reload apparmor
 ```
 
-Then restart the server. Startup logs `write-tier sandbox: on`, and
-`GET /version` shows `writeSandbox.state`. If anything is missing,
-startup logs `write-tier sandbox: UNAVAILABLE` with the fix for each
-problem and write-tier Bash falls back to the allowlist (more permission
-denials, same boundary). `bun run live-check:sandbox` proves it end to end.
+Then restart the server. `bun run doctor` and Setup > Checks show the
+sandbox line as OK, and `GET /version` shows `writeSandbox.state`. If
+anything is missing, startup logs `setup: warning sandbox: ...` with the
+fix, `bun run doctor` lists every fix, and write-tier Bash falls back to
+the allowlist (more permission denials, same boundary). `bun run live-check:sandbox` proves it end to end.
 
 Sandboxed Bash can reach `registry.npmjs.org` and `github.com`; every
 other host is refused. A project that needs more (a Python or Terraform
