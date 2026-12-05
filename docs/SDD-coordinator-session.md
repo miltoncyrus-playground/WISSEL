@@ -97,6 +97,15 @@ append-healed like every other table. The transcript is append-only.
 `src/services/coordinator-session.ts`: a `CoordinatorSessionHost` keeps
 at most one process per workstream in mode `session`.
 
+The session host has two kinds, chosen per workstream with
+`coordinator.host`:
+- the **stream host** (the default), as written below: a headless
+  `claude -p` on pipes;
+- the **tmux host**: the interactive `claude` in a tmux session Wissel
+  owns, which you can attach to from a terminal or the window's Terminal
+  tab (`docs/SDD-coordinator-tmux.md`). Both keep the same interface, so
+  the dispatcher, the routes, the mode and the limits below don't change.
+
 - **The process:**
   `claude -p --input-format stream-json --output-format stream-json --verbose --permission-mode default --allowedTools mcp__wissel__* --mcp-config <wissel tools>`
   on the first enabled claude-cli harness. The harness env is used as
@@ -179,6 +188,10 @@ verdict, and the transcript records it as a `gate` entry beside the call.
 - Each stream-json event from the process becomes a transcript entry:
   assistant text (merged per message), tool use, tool result and the
   final result. Usage feeds `spendTodayUsd` and `contextTokens`.
+- For the tmux host the transcript comes from claude's own session file
+  (its JSONL, read by `src/services/coordinator-transcript-tail.ts`), not
+  from stream-json: the same entries, and the same routes below
+  (`docs/SDD-coordinator-tmux.md` §4.4).
 - `GET /workstreams/:id/session` returns the row and the last 200
   entries. `GET /workstreams/:id/session/stream` is SSE from a given
   `seq`, so a reload or a second device catches up and then follows.
@@ -207,6 +220,9 @@ the chat when the workstream's mode is `session`:
   - the Remote Control link ("open in Claude");
   - **Stop** and **Restart**.
 - **Mode `cards`:** the tab looks as it does today.
+- **A tmux session** adds the Terminal tab beside the chat: a real
+  terminal on the same session, and the attach line in the header
+  (`docs/SDD-coordinator-tmux.md` §4.5, §4.7).
 
 ### 4.6 Fallback, safety and cost
 

@@ -24,7 +24,7 @@ export interface Workstream {
   quietHours?: { start: string; end: string; timezone: string };
   digests?: { cron: string; timezone: string }[];
   /** docs/SDD-coordinator-session.md §3: how judgment runs. Unset is cards. */
-  coordinator?: { mode: CoordinatorMode; dailySpendUsd?: number };
+  coordinator?: { mode: CoordinatorMode; dailySpendUsd?: number; host?: SessionHost };
 }
 
 export interface Decision {
@@ -146,6 +146,9 @@ export async function post(path: string, body?: unknown, method: "POST" | "PATCH
 
 export type SessionState = "stopped" | "starting" | "live" | "idle" | "failed";
 export type CoordinatorMode = "session" | "cards";
+/** Where the session runs (docs/SDD-coordinator-tmux.md §3): headless on
+ *  pipes, or an interactive claude in tmux. Unset is "stream". */
+export type SessionHost = "stream" | "tmux";
 
 /** Which judgment runs now, and why cards when they do (§4.6). */
 export type Judgment = { runsOn: "session" } | { runsOn: "cards"; reason: string };
@@ -163,6 +166,11 @@ export interface SessionRow {
   spendDay?: string;
   capDay?: string;
   briefedAt?: string;
+  /** docs/SDD-coordinator-tmux.md §3: the host it last ran on, and for
+   *  tmux the session's name. */
+  host?: SessionHost;
+  tmuxSession?: string;
+  busy?: boolean;
 }
 
 export type TranscriptKind = "event" | "owner" | "assistant" | "tool-call" | "tool-result" | "gate" | "system" | "result" | "terminal";
@@ -180,6 +188,9 @@ export interface SessionData {
   row: SessionRow;
   entries: TranscriptEntry[];
   judgment?: Judgment;
+  /** For the tmux host, the line that attaches a terminal to it
+   *  (docs/SDD-coordinator-tmux.md §4.5): `tmux -L wissel attach -t ...`. */
+  attach?: string;
 }
 
 /** The daily cap when the workstream sets none (§4.6). */
@@ -202,6 +213,25 @@ export const sessionControl = (id: string, what: "start" | "stop" | "restart") =
 /** PATCH /workstreams/:id {coordinator: {mode}}: a policy revision
  *  (policy.edit). The server keeps a cap already set. */
 export const setCoordinatorMode = (id: string, mode: CoordinatorMode) => post(`/workstreams/${encodeURIComponent(id)}`, { coordinator: { mode } }, "PATCH");
+
+/** PATCH /workstreams/:id {coordinator: {host}} (docs/SDD-coordinator-tmux.md
+ *  §5): policy.edit, a policy revision. The server keeps the mode, and a
+ *  running session moves to the new host. */
+export const setCoordinatorHost = (id: string, host: SessionHost) => post(`/workstreams/${encodeURIComponent(id)}`, { coordinator: { host } }, "PATCH");
+
+/** The workstream's host: "stream" unless set to "tmux". */
+export const sessionHostOf = (ws: Workstream): SessionHost => (ws.coordinator?.host === "tmux" ? "tmux" : "stream");
+
+/** Whether the window shows the Terminal tab (docs/SDD-coordinator-tmux.md
+ *  §4.7): the workstream's session is set to the tmux host, or a tmux
+ *  session of it is still running after a switch back. Never without a
+ *  session host, never in mode cards. */
+export function usesTmux(ws: Workstream, session: SessionData | undefined): boolean {
+  if (!usesSession(ws, session)) return false;
+  if (sessionHostOf(ws) === "tmux") return true;
+  const row = session!.row;
+  return row.host === "tmux" && row.state !== "stopped" && row.state !== "failed";
+}
 
 /** The line saying which judgment runs (§4.6). */
 export function judgmentLine(j: Judgment): string {

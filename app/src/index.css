@@ -794,6 +794,17 @@ a.result-text:hover { text-decoration: underline; }
 .ws-chip-asked { color: #8a6d00; }
 .ws-chip-queued { color: #2f5fb3; }
 .ws-chip-denied, .ws-chip-error { color: var(--danger, #b00020); }
+/* The tmux host (docs/SDD-coordinator-tmux.md §4.5, §4.7): the host
+   selector, the attach line and the Terminal tab. */
+.ws-host select { margin-left: 4px; }
+.ws-attach { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ws-attach-line { font-family: var(--mono, monospace); font-size: 0.85em; background: var(--surface, #f6f6f6); padding: 2px 6px; border-radius: 4px; user-select: all; }
+.ws-term { display: grid; gap: 8px; }
+.ws-term-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; border: 1px solid var(--rule, #ddd); padding: 8px 12px; }
+.ws-term-readonly { color: #8a6d00; }
+.ws-term-status { color: var(--muted, #666); }
+.ws-term-message { margin: 0; color: var(--danger, #b00020); }
+.ws-term-screen { height: 60vh; min-height: 320px; background: #000; padding: 4px; }
 
 /* Embedded in the board's coordinator dock: the screen alone. */
 .shell.is-embedded { display: block; min-height: 100vh; }
