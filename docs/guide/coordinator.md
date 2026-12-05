@@ -322,6 +322,78 @@ transcript (SSE). `POST .../session/messages {text}`, `.../start`,
 `.../stop` and `.../restart` need `policy.edit`. Setting the mode back
 to `cards` stops a running session.
 
+### The tmux host: a session you can attach to
+
+By default the session runs headless, on pipes (the **stream host**),
+and you see it only through the chat or the Remote Control link. On the
+**tmux host** it is the full interactive `claude` in a tmux session that
+Wissel owns, one per workstream, and you can attach to it like any
+Claude Code session you run yourself (`docs/SDD-coordinator-tmux.md`).
+Wissel still drives it: events and your chat messages go in while it is
+idle, the chat shows its transcript (read from claude's own session
+file), and the spend cap, the fallback to decision cards and the policy
+gate work as above.
+
+**Choosing it.** In the window, **The session runs: in a terminal
+(tmux)** beside the mode switch, or `PATCH /workstreams/:id
+{"coordinator": {"host": "tmux"}}`. It needs `policy.edit` and is a
+policy revision; a PATCH with only `host` keeps the mode. Changing the
+host restarts a running session on the new one, resuming its
+conversation. It needs `tmux` on the board's host.
+
+**How it runs.** Wissel uses its own tmux server, `tmux -L wissel`, so
+it never touches your own tmux. Where systemd is there the server runs
+outside `wissel.service`, so a board restart leaves the session running
+and the next board reconnects to it by name. An idle session stays up
+(it costs nothing while it waits). Stop sends `/exit`, then ends the
+tmux session.
+
+**Typing while it works.** Wissel types into the session only while it
+is idle and its prompt line is empty. If you are half-way through a
+line, it waits and tries again. What it types is one short line ("2 new
+events. Call wissel_inbox."); the session then reads the events, fenced
+as untrusted, through its `wissel_inbox` tool. What you type in the
+terminal goes straight to claude as your own turn, and the chat shows it
+as yours.
+
+**Attaching from a terminal.** The window's header shows the command,
+with a Copy button:
+
+```
+tmux -L wissel attach -t wissel-coord-<first 8 of the workstream id>
+```
+
+or run `bun run coordinator:attach <workstream name or id>`, which looks
+the workstream up and attaches. Detach with tmux's own key (`Ctrl-b d`)
+and the session keeps running. Attaching and detaching show in the chat.
+
+**Attaching from the browser.** The window gets a **Terminal** tab for a
+tmux session: a real terminal (xterm.js) on the same tmux session, over
+a websocket. Its header shows the session's state dot, a **Read-only**
+badge when you can only watch, whether it is connected, **Reconnect**,
+and the attach line. Everyone attached sees the same screen; the window
+takes the size of whoever typed last, so another viewer's may look
+cropped or padded.
+
+**Who may use the browser terminal:**
+- Sign-in must be on (`WISSEL_AUTH=tokens`). Without it the board
+  refuses the terminal and the tab says why, since nobody could be told
+  apart.
+- `policy.edit` on the workstream lets you type. `board.read` gets a
+  read-only terminal: you see the output, and your keys are dropped.
+  Card runs and the session's own token never get one.
+- The tab signs the websocket in with a short-lived personal token (it
+  shows as "browser terminal" in your tokens and is revoked as soon as
+  the terminal connects). The token goes in the first message, never in
+  the URL, and the page must be on the board's own address.
+- At most 3 browser terminals per session.
+- Opening and closing a browser terminal is in the audit log and the
+  chat (who, and whether read-only). Keystrokes are not logged; the
+  transcript records what was submitted.
+
+Remember that the terminal is a Claude session with Wissel's tools:
+whoever types, its actions still go through the tools and the gate.
+
 ## The decisions channel
 
 A workstream's channel is where its decisions show up for people
@@ -466,17 +538,22 @@ the app's window in embed mode (`/app?embed=1`, with no rail or tab bar).
 The dock remembers whether it is open and which window it showed. It lists the
 workstreams, and each one's window (`#/coordinator/<id>`) has a header:
 each project's role and decider, Shadow, the channel, chat and quiet
-hours. It then has four tabs:
+hours. It then has four tabs, five for a session on the tmux host:
 - **Conversation:** first, which judgment runs (the session, or
-  decision cards and why), with a switch between the two modes. In
+  decision cards and why), with a switch between the two modes and the
+  host the session runs on (in the background, or in a terminal). In
   mode `cards`: planned cards that haven't started, each with Hold or
   Release; what reached the inbox; your messages (Send); and open owner
   tasks with their steps as tick-boxes and a Done that runs the task's
   check. In mode `session` it is the session's chat:
   - a header with the state, today's spend against the cap, context
-    use, the "open in Claude" link, Stop and Restart;
+    use, the "open in Claude" link, Stop and Restart, and for a tmux
+    session the attach command with Copy;
   - the transcript as it streams, with each tool call's gate verdict;
   - then the message box, the planned cards and the owner tasks.
+- **Terminal** (a tmux session only): the session itself in a browser
+  terminal, with the state dot, the Read-only badge when you can only
+  watch, Reconnect and the attach command. See "The tmux host" above.
 - **Decisions:** each decision with Flip.
 - **Log:** the channel outbox and the gate's decisions.
 - **Settings:** each project's role, each duty's owner, and Shadow. A

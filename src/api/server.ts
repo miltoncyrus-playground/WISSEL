@@ -3739,8 +3739,9 @@ if (import.meta.main) {
           revokeCredentials: (workstreamId: string) => identity.revokeCoordinatorToken(workstreamId),
         }
       : {}),
-    tmux: { boardUrl: `http://${hookHost}:${port}` },
     ...scriptedSession,
+    // e2e: the scripted session's own tmux socket, with this board's hooks.
+    tmux: { ...scriptedSession?.tmux, boardUrl: `http://${hookHost}:${port}` },
   };
 
   const app = createApp(board, registry, telemetry, {

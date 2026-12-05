@@ -526,13 +526,23 @@ describe("WISSEL_COORDINATOR_SESSION_SCRIPT (e2e only)", () => {
 
   test("set: one claude-cli stand-in harness, a temp home, and the script handed to the stand-in", () => {
     const deps = scriptedSessionDeps({ WISSEL_COORDINATOR_SESSION_SCRIPT: "/x/script.json" })!;
-    expect(deps.harnesses!.all()).toEqual([{ id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true }]);
+    // Its config dir (session JSONL, trust) is the temp home, never ~/.claude.
+    expect(deps.harnesses!.all()).toEqual([{ id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true, env: { CLAUDE_CONFIG_DIR: SCRIPTED_SESSION_HOME } }]);
     expect(deps.homeDir).toBe(SCRIPTED_SESSION_HOME);
     expect(SCRIPTED_SESSION_HOME.startsWith(tmpdir())).toBe(true);
     expect(deps.extraEnv).toEqual({ FAKE_CLAUDE_SCRIPT: "/x/script.json" });
     // The e2e board runs without sign-in, on loopback.
     expect(deps.signIn!()).toBe(true);
     // Nothing else is overridden: the real spawn, trust check and command.
-    expect(Object.keys(deps).sort()).toEqual(["extraEnv", "harnesses", "homeDir", "signIn"]);
+    expect(Object.keys(deps).sort()).toEqual(["extraEnv", "harnesses", "homeDir", "signIn", "tmux"]);
+  });
+
+  test("set: the tmux host runs on its own wissel-test-<random> server, never the live wissel socket, outside systemd", () => {
+    const a = scriptedSessionDeps({ WISSEL_COORDINATOR_SESSION_SCRIPT: "/x/script.json" })!.tmux!;
+    const b = scriptedSessionDeps({ WISSEL_COORDINATOR_SESSION_SCRIPT: "/x/script.json" })!.tmux!;
+    expect(a.socket).toMatch(/^wissel-test-[0-9a-f]{8}$/);
+    expect(a.socket).not.toBe(b.socket);
+    expect(a.systemdScope).toBe(false);
+    expect(Object.keys(a).sort()).toEqual(["socket", "systemdScope"]);
   });
 });
