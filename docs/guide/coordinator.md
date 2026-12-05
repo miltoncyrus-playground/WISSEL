@@ -344,7 +344,11 @@ conversation. It needs `tmux` on the board's host.
 **How it runs.** Wissel uses its own tmux server, `tmux -L wissel`, so
 it never touches your own tmux. Where systemd is there the server runs
 outside `wissel.service`, so a board restart leaves the session running
-and the next board reconnects to it by name. An idle session stays up
+and the next board reconnects to it by name. Under launchd on macOS the
+agent's `AbandonProcessGroup` does the same. Under
+`bun run serve:supervised` the server is started with `setsid` where
+that exists; where it doesn't (a stock Mac), the server stops with the
+board's terminal session, and the next start begins a new one. An idle session stays up
 (it costs nothing while it waits). Stop sends `/exit`, then ends the
 tmux session.
 

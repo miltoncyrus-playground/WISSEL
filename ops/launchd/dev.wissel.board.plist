@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Wissel's board as a launchd user agent on macOS
+  (docs/SDD-first-users.md §3.3 step 4 and §3.4).
+
+  A template: the installer (scripts/install.sh, with its service option) fills in
+  __WISSEL_DIR__ (the checkout), __BUN__ (the bun binary), __PATH__ and
+  __HOME__, and writes it to ~/Library/LaunchAgents/dev.wissel.board.plist.
+  See ops/launchd/README.md for doing it by hand.
+
+  - KeepAlive.SuccessfulExit=false: launchd starts Wissel again after any
+    non-zero exit, so exit 75 (restart when idle) restarts it, and a clean
+    stop (exit 0) leaves it stopped.
+  - AbandonProcessGroup=true: when the board exits, launchd leaves the
+    rest of its process group alone, so Wissel's tmux server (the
+    coordinator's tmux host) and its sessions survive the restart.
+  - WISSEL_SUPERVISOR=launchd: tells Wissel something will start it again,
+    which restart-when-idle needs (src/services/restart-when-idle.ts).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.wissel.board</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>run</string>
+    <string>serve</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__WISSEL_DIR__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>WISSEL_SUPERVISOR</key>
+    <string>launchd</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>__PATH__</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>AbandonProcessGroup</key>
+  <true/>
+
+  <!-- launchd waits this long between starts, so a board that fails at
+       once doesn't spin. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- A file directly in ~/Library/Logs: launchd doesn't create
+       missing folders for these. -->
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/wissel-board.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/wissel-board.log</string>
+</dict>
+</plist>

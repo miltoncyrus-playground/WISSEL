@@ -49,6 +49,7 @@ import type { NewTranscriptEntry } from "./coordinator-transcript.ts";
 import { TranscriptTail, type TailUsage, type WisselInput } from "./coordinator-transcript-tail.ts";
 import { COORDINATOR_ALLOWED_TOOLS, CRASH_BACKOFF_MS, EVENTS_HEADER, MCP_CONFIG_FILE, MCP_SERVER_PATH, NOTE_TOOL, OWNER_MESSAGE_HEADER, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
 import type { Workstream } from "./workstreams.ts";
+import { detectSupervisor, type Supervisor } from "./restart-when-idle.ts";
 
 /** Wissel's own tmux server: never the owner's default socket. */
 export const TMUX_SOCKET = "wissel";
@@ -200,7 +201,31 @@ export interface TmuxOptions {
    *  the service's cgroup. Default: when systemd-run is on PATH and a user
    *  session bus is there. Tests set false. */
   systemdScope?: boolean;
+  /** Who restarts the board. Default detectSupervisor(process.env). */
+  supervisor?: Supervisor;
+  /** Whether `setsid` is on PATH. Default Bun.which("setsid"). */
+  setsid?: boolean;
   log?: (line: string) => void;
+}
+
+/**
+ * What a new tmux server is started under, so it outlives a board restart
+ * (docs/SDD-first-users.md §3.4):
+ * - systemd: its own scope (`systemd-run --user --scope`), since the
+ *   unit's KillMode would otherwise take it down.
+ * - launchd: nothing. The plist's AbandonProcessGroup=true stops launchd
+ *   killing the board's process group when it exits.
+ * - the plain script supervisor (`bun run serve:supervised`): `setsid`,
+ *   where it exists, so a Ctrl-C or a closed terminal doesn't reach the
+ *   server. Where it doesn't (stock macOS), the server stops with the
+ *   board's session, and the next start begins a fresh one.
+ * - no supervisor: nothing; the board isn't restarted anyway.
+ * "scope" means try systemd-run first and fall back to a plain start.
+ */
+export function serverStartPrefix(o: { scope: boolean; supervisor: Supervisor | undefined; setsid: boolean }): { kind: "scope" | "setsid" | "plain"; prefix: string[] } {
+  if (o.scope) return { kind: "scope", prefix: [] };
+  if (o.supervisor === "script" && o.setsid) return { kind: "setsid", prefix: ["setsid"] };
+  return { kind: "plain", prefix: [] };
 }
 
 /** One tmux server, by its socket. Every call is `tmux -L <socket> ...`. */
@@ -209,6 +234,7 @@ export class Tmux {
   private readonly binary: string;
   private readonly configFile: string;
   private readonly scope: boolean;
+  private readonly start: ReturnType<typeof serverStartPrefix>;
   private readonly log: (line: string) => void;
 
   constructor(opts: TmuxOptions = {}) {
@@ -216,6 +242,8 @@ export class Tmux {
     this.binary = opts.binary ?? "tmux";
     this.configFile = opts.configFile ?? "/dev/null";
     this.scope = opts.systemdScope ?? (process.platform === "linux" && Bun.which("systemd-run") !== null && Boolean(process.env.XDG_RUNTIME_DIR || process.env.DBUS_SESSION_BUS_ADDRESS));
+    const supervisor = "supervisor" in opts ? opts.supervisor : detectSupervisor(process.env);
+    this.start = serverStartPrefix({ scope: this.scope, supervisor, setsid: opts.setsid ?? Bun.which("setsid") !== null });
     this.log = opts.log ?? ((l) => console.log(l));
   }
 
@@ -256,8 +284,13 @@ export class Tmux {
    * if need be. A server this starts runs in its own systemd scope when
    * systemd is there, since wissel.service's KillMode would kill it on
    * every restart otherwise. A refused scope falls back to a plain start.
+   * Elsewhere serverStartPrefix decides (setsid under the script
+   * supervisor, nothing under launchd).
    */
   async startSession(args: string[]): Promise<TmuxResult> {
+    if (this.start.kind === "setsid" && !(await this.serverRunning())) {
+      return this.run(args, undefined, this.start.prefix);
+    }
     if (this.scope && !(await this.serverRunning())) {
       const r = await this.run(args, undefined, ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", `${TMUX_SCOPE_UNIT}-${this.socket}`]);
       if (r.code === 0) return r;
