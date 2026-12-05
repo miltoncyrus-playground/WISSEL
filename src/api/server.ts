@@ -3853,7 +3853,7 @@ if (import.meta.main) {
   if (conciergeScript) console.log(`ask: scripted concierge from ${conciergeScript} (WISSEL_CONCIERGE_SCRIPT), no model calls`);
   console.log(`wissel board api on ${bind.hostname}:${port} (db: ${dbPath})`);
   const supervisor = detectSupervisor(process.env);
-  console.log(supervisor ? `restart when idle: available (supervisor: ${supervisor})` : "restart when idle: off, nothing would start Wissel again (run it under systemd or `bun run serve:supervised`)");
+  console.log(supervisor ? `restart when idle: available (supervisor: ${supervisor})` : "restart when idle: off, nothing would start Wissel again (run it under systemd, launchd or `bun run serve:supervised`)");
   if (bind.open) console.error(bind.warning);
   const v = getVersionInfo();
   console.log(`version: ${v.commitShort}${v.dirty ? "+dirty" : ""} (${v.branch})`);

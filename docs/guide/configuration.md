@@ -162,7 +162,7 @@ the CLI or the tests rather than the running board.
 | Variable | Default | What it does |
 |---|---|---|
 | `WISSEL_OWNER_HANDLE` | the OS user | Handle of the single-owner principal every action is attributed to (`GET /me`, `GET /audit`). Read once, on the first start against a database. |
-| `WISSEL_SUPERVISOR` | unset | `script` when `bun run serve:supervised` started Wissel (the script sets it). With it, or under systemd, `POST /admin/restart-when-idle` is allowed; with neither it is refused. |
+| `WISSEL_SUPERVISOR` | unset | `script` when `bun run serve:supervised` started Wissel (the script sets it), `launchd` under the macOS launchd agent (`ops/launchd/dev.wissel.board.plist` sets it). With either, or under systemd, `POST /admin/restart-when-idle` is allowed; with none it is refused. |
 | `WISSEL_COMMIT` | from git | Commit to report when there's no `.git` (`src/core/version.ts`). |
 | `WISSEL_CONCIERGE_SCRIPT` | unset | e2e only: Ask's concierge answers from this JSON script (`e2e/fixtures/concierge-script.json`) instead of `claude -p`. Leave unset in real use. |
 | `WISSEL_COORDINATOR_SESSION_SCRIPT` | unset | e2e only: the coordinator session runs on a one-harness stand-in pool, in a workspace under the temp folder, with this JSON script for the stand-in `claude` (`e2e/fixtures/coordinator-session-script.json`). Leave unset in real use. |

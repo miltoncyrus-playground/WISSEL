@@ -7,20 +7,26 @@
 // That is systemd (`Restart=on-failure` restarts on any non-zero exit, and
 // `RestartForceExitStatus=75` makes it explicit), or `bun run
 // serve:supervised` (scripts/serve-supervised.sh) by hand. Phase 0 spike
-// S3 confirmed both, and that `bun run` passes the code through. With no
-// supervisor the route refuses: exiting would leave the board down.
+// S3 confirmed both, and that `bun run` passes the code through. On macOS
+// it is launchd (docs/SDD-first-users.md §3.4): the agent in
+// ops/launchd/dev.wissel.board.plist has KeepAlive.SuccessfulExit=false,
+// so any non-zero exit, 75 included, starts Wissel again, and it sets
+// WISSEL_SUPERVISOR=launchd. With no supervisor the route refuses:
+// exiting would leave the board down.
 
 /** EX_TEMPFAIL: "try again", what a supervisor treats as restart. */
 export const RESTART_EXIT_CODE = 75;
 export const RESTART_POLL_MS = 5000;
 
-export type Supervisor = "systemd" | "script";
+export type Supervisor = "systemd" | "script" | "launchd";
 
 /** Who would start Wissel again after it exits 75, from the environment:
- *  systemd sets INVOCATION_ID for every unit it starts, and the wrapper
- *  script sets WISSEL_SUPERVISOR=script. */
+ *  systemd sets INVOCATION_ID for every unit it starts, the wrapper
+ *  script sets WISSEL_SUPERVISOR=script, and the launchd plist sets
+ *  WISSEL_SUPERVISOR=launchd (launchd itself sets nothing to tell). */
 export function detectSupervisor(env: Record<string, string | undefined>): Supervisor | undefined {
   if (env.WISSEL_SUPERVISOR === "script") return "script";
+  if (env.WISSEL_SUPERVISOR === "launchd") return "launchd";
   if (env.WISSEL_SUPERVISOR === "systemd" || (env.INVOCATION_ID && env.INVOCATION_ID.trim())) return "systemd";
   return undefined;
 }
@@ -71,7 +77,7 @@ export class RestartWhenIdle {
     if (!this.deps.supervisor) {
       return {
         ok: false,
-        error: "nothing would start Wissel again: run it under systemd (Restart=on-failure, or RestartForceExitStatus=75) or with `bun run serve:supervised`. Not restarting.",
+        error: "nothing would start Wissel again: run it under systemd (Restart=on-failure, or RestartForceExitStatus=75), under launchd (ops/launchd/dev.wissel.board.plist), or with `bun run serve:supervised`. Not restarting.",
       };
     }
     if (!this.requestedAt) {

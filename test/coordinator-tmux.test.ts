@@ -13,7 +13,7 @@ import { WorkstreamStore, workstreamCheck, coordinatorHostOf } from "../src/serv
 import { DecisionStore } from "../src/services/decisions.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
 import { CoordinatorSessionHost, CoordinatorSessionStore, type CoordinatorSessionDeps } from "../src/services/coordinator-session.ts";
-import { BRIEFING_FILE, FIRST_TURN, HOOKS_FILE, Tmux, tmuxSessionName } from "../src/services/coordinator-tmux.ts";
+import { BRIEFING_FILE, FIRST_TURN, HOOKS_FILE, Tmux, serverStartPrefix, tmuxSessionName } from "../src/services/coordinator-tmux.ts";
 import { AuthorizationLog, withAuthorizationRecords } from "../src/services/authorization.ts";
 import { PolicyRevisions } from "../src/services/policy-revision.ts";
 import { requirementFor } from "../src/services/permissions.ts";
@@ -301,6 +301,18 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     expect(await w.tmux.hasSession(w.name)).toBe(true);
     await host.stop(w.ws.id);
     expect(await w.tmux.hasSession(w.name)).toBe(false);
+  });
+});
+
+describe("starting the tmux server per supervisor (docs/SDD-first-users.md §3.4)", () => {
+  test("systemd uses its scope; launchd relies on AbandonProcessGroup; the script supervisor uses setsid where it exists", () => {
+    expect(serverStartPrefix({ scope: true, supervisor: "systemd", setsid: true })).toEqual({ kind: "scope", prefix: [] });
+    expect(serverStartPrefix({ scope: false, supervisor: "launchd", setsid: true })).toEqual({ kind: "plain", prefix: [] });
+    expect(serverStartPrefix({ scope: false, supervisor: "launchd", setsid: false })).toEqual({ kind: "plain", prefix: [] });
+    expect(serverStartPrefix({ scope: false, supervisor: "script", setsid: true })).toEqual({ kind: "setsid", prefix: ["setsid"] });
+    // A stock Mac has no setsid: a plain start, which stops with the board.
+    expect(serverStartPrefix({ scope: false, supervisor: "script", setsid: false })).toEqual({ kind: "plain", prefix: [] });
+    expect(serverStartPrefix({ scope: false, supervisor: undefined, setsid: true })).toEqual({ kind: "plain", prefix: [] });
   });
 });
 

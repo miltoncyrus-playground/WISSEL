@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { SqliteBoard } from "../src/services/board.ts";
 import { Registry } from "../src/core/registry.ts";
 import { createApp } from "../src/api/server.ts";
-import { isAgentProcess, killExternalProcess, listProcProcesses, reconcileOrphanedTasks } from "../src/core/crash-recovery.ts";
+import { isAgentProcess, killExternalProcess, listHostProcesses, listProcProcesses, parseLsofCwd, parsePsOutput, reconcileOrphanedTasks } from "../src/core/crash-recovery.ts";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -273,6 +273,91 @@ test("listProcProcesses + killExternalProcess: real /proc sees a real child's cw
     proc.kill("SIGKILL");
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// --- macOS: ps + lsof instead of /proc (docs/SDD-first-users.md §3.4),
+// from fixture output with platform "darwin", on any host. ---
+
+const PS_FIXTURE = `    1     0 /sbin/launchd
+  412     1 /usr/libexec/logd
+ 9001  8800 /Users/u/.local/bin/claude -p --output-format stream-json
+ 9002  8800 /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js exec
+ 9003  8800 /bin/zsh -l
+ 9004  8800 claude --resume abc
+`;
+
+function lsofFixture(pid: number, cwd: string): string {
+  return `p${pid}\nfcwd\nn${cwd}\n`;
+}
+
+function darwinRunner(cwds: Record<number, string>, calls: string[][] = []) {
+  return (argv: string[]) => {
+    calls.push(argv);
+    if (argv[0] === "ps") return { code: 0, stdout: PS_FIXTURE };
+    if (argv[0] === "lsof") {
+      const pid = Number(argv[argv.indexOf("-p") + 1]);
+      return cwds[pid] ? { code: 0, stdout: lsofFixture(pid, cwds[pid]!) } : { code: 1, stdout: "" };
+    }
+    throw new Error(`unexpected ${argv.join(" ")}`);
+  };
+}
+
+test("parsePsOutput: pid, ppid and argv from `ps -axo pid=,ppid=,command=`", () => {
+  const rows = parsePsOutput(PS_FIXTURE);
+  expect(rows.map((r) => r.pid)).toEqual([1, 412, 9001, 9002, 9003, 9004]);
+  expect(rows[2]).toEqual({ pid: 9001, ppid: 8800, argv: ["/Users/u/.local/bin/claude", "-p", "--output-format", "stream-json"] });
+  expect(parsePsOutput("\n  garbage\n")).toEqual([]);
+});
+
+test("parseLsofCwd: the n line of `lsof -a -d cwd -p <pid> -Fn`", () => {
+  expect(parseLsofCwd(lsofFixture(9001, "/Users/u/.wissel/worktrees/x"))).toBe("/Users/u/.wissel/worktrees/x");
+  expect(parseLsofCwd("p9001\nfcwd\nn/path with spaces/wt\n")).toBe("/path with spaces/wt");
+  expect(parseLsofCwd("")).toBeUndefined();
+});
+
+test("listHostProcesses on darwin: ps lists, lsof reads the cwd of agent processes only; an unreadable cwd is skipped", () => {
+  const calls: string[][] = [];
+  const out = listHostProcesses({ platform: "darwin", run: darwinRunner({ 9001: "/Users/u/.wissel/worktrees/a", 9002: "/Users/u/.wissel/worktrees/b" }, calls) });
+  expect(out).toEqual([
+    { pid: 9001, cwd: "/Users/u/.wissel/worktrees/a", argv: ["/Users/u/.local/bin/claude", "-p", "--output-format", "stream-json"] },
+    { pid: 9002, cwd: "/Users/u/.wissel/worktrees/b", argv: ["/opt/homebrew/bin/node", "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js", "exec"] },
+  ]);
+  expect(calls[0]).toEqual(["ps", "-axo", "pid=,ppid=,command="]);
+  // zsh, launchd and logd never get an lsof call; 9004 does, and has no readable cwd.
+  expect(calls.slice(1).map((c) => c.join(" "))).toEqual(["lsof -a -d cwd -p 9001 -Fn", "lsof -a -d cwd -p 9002 -Fn", "lsof -a -d cwd -p 9004 -Fn"]);
+});
+
+test("listHostProcesses on darwin: a failing ps throws, which reconcileOrphanedTasks treats as can't check", async () => {
+  expect(() => listHostProcesses({ platform: "darwin", run: () => ({ code: 1, stdout: "" }) })).toThrow("ps exited 1");
+  const board = new SqliteBoard();
+  const task = await seedRunning(board);
+  const errors: string[] = [];
+  const count = await reconcileOrphanedTasks(board, {
+    homeDir: HOME,
+    listProcesses: () => listHostProcesses({ platform: "darwin", run: () => ({ code: 1, stdout: "" }) }),
+    logError: (l) => errors.push(l),
+  });
+  expect(count).toBe(1);
+  expect(errors.some((l) => l.includes("can't check for live agent processes"))).toBe(true);
+  expect((await board.get(task.id))?.status).toBe("inbox");
+});
+
+test("reconcileOrphanedTasks on darwin: the claude found by ps/lsof in the task's worktree is killed before the reset; others are left", async () => {
+  const board = new SqliteBoard();
+  const task = await seedRunning(board);
+  const killed: number[] = [];
+  const count = await reconcileOrphanedTasks(board, {
+    homeDir: HOME,
+    listProcesses: () => listHostProcesses({ platform: "darwin", run: darwinRunner({ 9001: worktreeOf(task.id), 9002: worktreeOf("someone-else"), 9004: `${worktreeOf(task.id)}/src` }) }),
+    killProcess: async (pid) => {
+      killed.push(pid);
+      return true;
+    },
+    log: () => {},
+  });
+  expect(count).toBe(1);
+  expect(killed).toEqual([9001, 9004]);
+  expect((await board.get(task.id))?.status).toBe("inbox");
 });
 
 test("killExternalProcess: an already-gone pid counts as stopped", async () => {
