@@ -83,9 +83,15 @@ export function sendKeysCommands(name: string, bytes: Uint8Array): string[] {
 }
 
 /** The screen a terminal starts from: clear, the captured lines (with
- *  their escapes, -e), and the cursor where the pane has it. */
+ *  their escapes, -e), and the cursor where the pane has it. Blank lines
+ *  below the cursor are dropped: the pane is TMUX_HEIGHT rows, and in a
+ *  shorter browser terminal they would scroll the text off its screen. */
 export function screenBytes(capture: string, cursor?: { x: number; y: number }): Uint8Array {
   const lines = capture.replace(/\n$/, "").split("\n");
+  const blank = (line: string) => line.replace(/\x1b\[[0-9;:]*m/g, "").trim() === "";
+  let keep = lines.length;
+  while (keep > (cursor ? cursor.y + 1 : 1) && blank(lines[keep - 1]!)) keep--;
+  lines.length = keep;
   const at = cursor ? `\x1b[${cursor.y + 1};${cursor.x + 1}H` : "";
   return new TextEncoder().encode(`\x1b[0m\x1b[H\x1b[2J${lines.join("\x1b[0m\r\n")}\x1b[0m${at}`);
 }

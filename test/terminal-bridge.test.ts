@@ -75,6 +75,13 @@ describe("the control-mode protocol", () => {
     expect(dec(screenBytes("one\ntwo\n", { x: 3, y: 1 }))).toBe("\x1b[0m\x1b[H\x1b[2Jone\x1b[0m\r\ntwo\x1b[0m\x1b[2;4H");
   });
 
+  test("blank lines below the cursor are dropped, so a terminal shorter than the pane keeps the text on screen", () => {
+    const pane = ["> hi", "answer", "> ", ...Array(47).fill(""), "\x1b[0m"].join("\n") + "\n";
+    expect(dec(screenBytes(pane, { x: 2, y: 2 }))).toBe("\x1b[0m\x1b[H\x1b[2J> hi\x1b[0m\r\nanswer\x1b[0m\r\n> \x1b[0m\x1b[3;3H");
+    // A blank line at or above the cursor stays: the cursor's row exists.
+    expect(dec(screenBytes("top\n\n\n\n", { x: 0, y: 2 }))).toBe("\x1b[0m\x1b[H\x1b[2Jtop\x1b[0m\r\n\x1b[0m\r\n\x1b[0m\x1b[3;1H");
+  });
+
   test("the route and the Origin: the board's own Host or its public URL, nothing else, and none at all is refused", () => {
     expect(terminalRouteOf(new Request("http://b/workstreams/w1/session/terminal"))).toBe("w1");
     expect(terminalRouteOf(new Request("http://b/workstreams/w1/session/terminal?token=x"))).toBe("w1");

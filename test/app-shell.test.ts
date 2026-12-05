@@ -141,11 +141,13 @@ test("fonts are self-hosted @fontsource packages: no Google Fonts anywhere in ap
   }
 });
 
-test("app/ has no framework beyond the editor's stack (React, Vite, vitest); html-to-image is the one library (card 6)", async () => {
+test("app/ has no framework beyond the editor's stack (React, Vite, vitest); html-to-image and xterm.js are the libraries", async () => {
   const pkg = JSON.parse(await read("app/package.json")) as { dependencies: Record<string, string>; devDependencies: Record<string, string> };
   const deps = Object.keys(pkg.dependencies).filter((d) => !d.startsWith("@fontsource/"));
-  // html-to-image (MIT) makes the Wrapped card PNG (SDD §3.6).
-  expect(deps.sort()).toEqual(["html-to-image", "react", "react-dom"]);
+  // html-to-image (MIT) makes the Wrapped card PNG (SDD §3.6). xterm.js and
+  // its fit addon (MIT) are the coordinator window's Terminal tab, from
+  // the app's own dependencies, never a CDN (docs/SDD-coordinator-tmux.md §4.7).
+  expect(deps.sort()).toEqual(["@xterm/addon-fit", "@xterm/xterm", "html-to-image", "react", "react-dom"]);
   expect(Object.keys(pkg.devDependencies)).toContain("vitest");
   expect(Object.keys(pkg.devDependencies)).toContain("vite");
 });

@@ -20,6 +20,7 @@
 // model's window, or that was briefed before the last 04:00 in its
 // workstream's timezone, starts fresh with a new briefing.
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -443,13 +444,24 @@ export const SCRIPTED_SESSION_HOME = join(tmpdir(), "wissel-e2e-coordinator-sess
  * handed to the stand-in `claude` on the e2e PATH as FAKE_CLAUDE_SCRIPT.
  * The e2e board runs without sign-in (every spec would need a session
  * otherwise) on loopback, so the scripted host counts sign-in as on.
+ * The stand-in's config dir (its session JSONL and the trust file) is
+ * SCRIPTED_SESSION_HOME too, never the owner's ~/.claude, and the tmux
+ * host runs on its own server, `tmux -L wissel-test-<random>`, never the
+ * live `wissel` socket (docs/SDD-coordinator-tmux.md §6). A spec reads the
+ * socket from the attach line and kills that server after.
  * Unset in real use: undefined, and the host is as configured.
  */
 export function scriptedSessionDeps(env: Record<string, string | undefined>): Partial<CoordinatorSessionDeps> | undefined {
   const script = env.WISSEL_COORDINATOR_SESSION_SCRIPT;
   if (!script) return undefined;
-  const harness: Harness = { id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true };
-  return { harnesses: { all: () => [harness] }, homeDir: SCRIPTED_SESSION_HOME, extraEnv: { FAKE_CLAUDE_SCRIPT: script }, signIn: () => true };
+  const harness: Harness = { id: "e2e-coordinator-session", tool: "claude-cli", label: "Scripted coordinator session", enabled: true, env: { CLAUDE_CONFIG_DIR: SCRIPTED_SESSION_HOME } };
+  return {
+    harnesses: { all: () => [harness] },
+    homeDir: SCRIPTED_SESSION_HOME,
+    extraEnv: { FAKE_CLAUDE_SCRIPT: script },
+    signIn: () => true,
+    tmux: { socket: `wissel-test-${randomUUID().slice(0, 8)}`, systemdScope: false },
+  };
 }
 
 export type HostEvent ={ workstreamId: string; kind: "message"; message: unknown } | { workstreamId: string; kind: "state"; row: CoordinatorSessionRow };

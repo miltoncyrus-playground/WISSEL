@@ -15,6 +15,7 @@ const ALL_SPECS = [
   "board-user-mode.spec.ts",
   "board.spec.ts",
   "coordinator-session.spec.ts",
+  "coordinator-terminal.spec.ts",
   "coordinator.spec.ts",
   "feed.spec.ts",
   "listen.spec.ts",
@@ -33,9 +34,9 @@ const ALL_SPECS = [
 
 // A non-theme board.html change runs every spec that opens /board.
 // feed.spec.ts, listen.spec.ts, ask.spec.ts, ask-control.spec.ts,
-// voice.spec.ts, you.spec.ts, coordinator.spec.ts and coordinator-session.spec.ts only open
-// /app and its API, so they are not among them.
-const BOARD_HTML_SPECS = ALL_SPECS.filter((s) => !["app-look.spec.ts", "coordinator-session.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "ask.spec.ts", "ask-control.spec.ts", "voice.spec.ts", "you.spec.ts"].includes(s));
+// voice.spec.ts, you.spec.ts, coordinator.spec.ts, coordinator-session.spec.ts and
+// coordinator-terminal.spec.ts only open /app and its API, so they are not among them.
+const BOARD_HTML_SPECS = ALL_SPECS.filter((s) => !["app-look.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "ask.spec.ts", "ask-control.spec.ts", "voice.spec.ts", "you.spec.ts"].includes(s));
 
 describe("ALL_SPECS fixture", () => {
   test("matches the real e2e/*.spec.ts files on disk", () => {
@@ -97,19 +98,31 @@ describe("resolveAffectedSpecs", () => {
   test("app/** and its server file resolve to the six /app specs only", () => {
     for (const path of ["app/src/App.tsx", "app/package.json", "src/api/serve-app.ts"]) {
       const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
-      expect(result.specs).toEqual(["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "voice.spec.ts", "you.spec.ts"]);
+      expect(result.specs).toEqual(["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "voice.spec.ts", "you.spec.ts"]);
       expect(result.fullSuite).toBe(false);
     }
     // Not a prefix match on "app": a top-level "apps/" would be novel.
     expect(resolveAffectedSpecs([{ path: "apps/x.ts" }], ALL_SPECS).fullSuite).toBe(true);
   });
 
-  test("the coordinator session's host, transcript, stand-in and e2e script resolve to coordinator-session.spec.ts only", () => {
+  test("the coordinator session's host, transcript, stand-in and e2e script resolve to the two session specs only", () => {
     for (const path of ["src/services/coordinator-session.ts", "src/services/coordinator-transcript.ts", "test/fixtures/claude-stream/claude", "e2e/fixtures/coordinator-session-script.json"]) {
       const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
-      expect(result.specs).toEqual(["coordinator-session.spec.ts"]);
+      expect(result.specs).toEqual(["coordinator-session.spec.ts", "coordinator-terminal.spec.ts"]);
       expect(result.fullSuite).toBe(false);
     }
+  });
+
+  test("the tmux host, its tailer, the terminal bridge and the interactive stand-in resolve to coordinator-terminal.spec.ts only", () => {
+    for (const path of ["src/services/coordinator-tmux.ts", "src/services/coordinator-transcript-tail.ts", "src/services/terminal-bridge.ts", "test/fixtures/claude-stream/interactive.ts"]) {
+      const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
+      expect(result.specs).toEqual(["coordinator-terminal.spec.ts"]);
+      expect(result.fullSuite).toBe(false);
+    }
+  });
+
+  test("the terminal spec itself re-runs itself", () => {
+    expect(resolveAffectedSpecs([{ path: "e2e/coordinator-terminal.spec.ts" }], ALL_SPECS).specs).toEqual(["coordinator-terminal.spec.ts"]);
   });
 
   test("GET /feed's and GET /podcasts's services resolve to feed.spec.ts and listen.spec.ts only", () => {
