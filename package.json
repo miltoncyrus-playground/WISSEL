@@ -11,6 +11,8 @@
     "serve:supervised": "sh scripts/serve-supervised.sh",
     "build:editor": "cd pipeline-editor && npm run build",
     "build:app": "cd app && npm run build",
+    "setup": "bun install && (cd app && bun install) && (cd pipeline-editor && bun install) && bun run build:editor && bun run build:app",
+    "fresh-clone:check": "bun run scripts/fresh-clone-check.ts",
     "agents": "bun run src/cli.ts agents",
     "why": "bun run src/cli.ts why",
     "team": "bun run src/cli.ts team",

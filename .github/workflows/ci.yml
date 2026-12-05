@@ -51,3 +51,27 @@ jobs:
         run: |
           bun run build:editor
           bun run build:app
+
+  # A new user's first run (docs/SDD-first-users.md §3.1): clone, install,
+  # start the board, run one card with the stand-in `claude`, stop it.
+  # Not a required check. No cache and no node_modules from this checkout:
+  # scripts/fresh-clone-check.ts clones the commit into a temp folder with
+  # an empty HOME and installs there. macOS may fail until card F5 lands
+  # its process code, which removes continue-on-error.
+  fresh-clone:
+    name: fresh-clone (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+          no-cache: true
+      - name: Fresh-clone check
+        run: bun run fresh-clone:check
