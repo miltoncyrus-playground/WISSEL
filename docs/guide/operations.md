@@ -39,6 +39,9 @@ on the current code. `GET` on the same path shows whether a restart is
 pending, and `DELETE` cancels it. The supervisor can be:
 - systemd: `Restart=on-failure` restarts on 75, and adding
   `RestartForceExitStatus=75` makes that explicit;
+- launchd on macOS: the agent from `ops/launchd/dev.wissel.board.plist`
+  has `KeepAlive.SuccessfulExit=false`, so it starts Wissel again on any
+  non-zero exit, and sets `WISSEL_SUPERVISOR=launchd`;
 - `bun run serve:supervised` (`scripts/serve-supervised.sh`), when Wissel
   is started by hand.
 

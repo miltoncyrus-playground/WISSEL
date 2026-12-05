@@ -44,7 +44,7 @@ export async function reconcileOrphanedTasks(board: Pick<Board, "list" | "resetT
 
   const log = opts.log ?? ((line: string) => console.log(line));
   const logError = opts.logError ?? ((line: string) => console.error(line));
-  const listProcesses = opts.listProcesses ?? listProcProcesses;
+  const listProcesses = opts.listProcesses ?? (() => listHostProcesses());
   const killProcess = opts.killProcess ?? killExternalProcess;
 
   // One process listing for the whole pass, not one per task. Null means
@@ -101,9 +101,9 @@ export interface ProcessInfo {
 }
 
 export interface OrphanProcessOptions {
-  /** Injectable for tests; defaults to reading `/proc` (Linux only —
-   *  throws elsewhere, which reconcileOrphanedTasks treats as "can't
-   *  check"). */
+  /** Injectable for tests; defaults to listHostProcesses: `/proc` on
+   *  Linux, `ps` and `lsof` on macOS. A throw (no way to list) is treated
+   *  by reconcileOrphanedTasks as "can't check". */
   listProcesses?: () => ProcessInfo[] | Promise<ProcessInfo[]>;
   /** Resolves true once `pid` is gone, false if it couldn't be stopped. */
   killProcess?: (pid: number) => Promise<boolean>;
@@ -146,6 +146,73 @@ export function listProcProcesses(): ProcessInfo[] {
   return out;
 }
 
+/** What the `ps`/`lsof` lister runs, injectable so tests feed fixture
+ *  output with `platform: "darwin"` on Linux. */
+export interface PsProbes {
+  platform?: NodeJS.Platform;
+  /** Runs argv and returns its stdout and exit code. Default Bun.spawnSync. */
+  run?: (argv: string[]) => { code: number; stdout: string };
+}
+
+function spawnRun(argv: string[]): { code: number; stdout: string } {
+  const r = Bun.spawnSync(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+  return { code: r.exitCode ?? 1, stdout: r.stdout.toString() };
+}
+
+/** The live processes on this host: `/proc` on Linux (unchanged), and
+ *  `ps` plus `lsof` where there is no `/proc` (macOS, docs/SDD-first-users.md
+ *  §3.4). Throws when neither can run. */
+export function listHostProcesses(probes: PsProbes = {}): ProcessInfo[] {
+  const platform = probes.platform ?? process.platform;
+  if (platform === "linux") return listProcProcesses();
+  return listPsProcesses(probes);
+}
+
+/** `ps -axo pid=,ppid=,command=` lines as pid and argv. `command` is one
+ *  string, so argv is split on whitespace: a binary path with a space in
+ *  it reads wrong, which only matters to isAgentProcess, and that looks at
+ *  basenames of the first two words. */
+export function parsePsOutput(stdout: string): { pid: number; ppid: number; argv: string[] }[] {
+  const out: { pid: number; ppid: number; argv: string[] }[] = [];
+  for (const line of stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const argv = m[3]!.trim().split(/\s+/).filter(Boolean);
+    if (argv.length === 0) continue;
+    out.push({ pid: Number(m[1]), ppid: Number(m[2]), argv });
+  }
+  return out;
+}
+
+/** The cwd from `lsof -a -d cwd -p <pid> -Fn` (`p<pid>`, `fcwd`, `n<path>`
+ *  lines), or undefined when there is none. */
+export function parseLsofCwd(stdout: string): string | undefined {
+  for (const line of stdout.split("\n")) {
+    if (line.startsWith("n") && line.length > 1) return line.slice(1);
+  }
+  return undefined;
+}
+
+/**
+ * The `ps`/`lsof` lister. Only agent processes (isAgentProcess) get an
+ * `lsof` call, since nothing else is ever matched to a worktree; one whose
+ * cwd can't be read (another user's, or gone) is skipped, as on `/proc`.
+ * Throws only when `ps` itself fails.
+ */
+export function listPsProcesses(probes: PsProbes = {}): ProcessInfo[] {
+  const run = probes.run ?? spawnRun;
+  const ps = run(["ps", "-axo", "pid=,ppid=,command="]);
+  if (ps.code !== 0) throw new Error(`ps exited ${ps.code}`);
+  const out: ProcessInfo[] = [];
+  for (const p of parsePsOutput(ps.stdout)) {
+    if (!isAgentProcess(p.argv)) continue;
+    const lsof = run(["lsof", "-a", "-d", "cwd", "-p", String(p.pid), "-Fn"]);
+    const cwd = lsof.code === 0 ? parseLsofCwd(lsof.stdout) : undefined;
+    if (cwd) out.push({ pid: p.pid, cwd, argv: p.argv });
+  }
+  return out;
+}
+
 function resolvedPath(path: string): string {
   try {
     return realpathSync(path);
@@ -161,6 +228,15 @@ function isAlive(pid: number): boolean {
     process.kill(pid, 0);
   } catch {
     return false;
+  }
+  if (process.platform !== "linux") {
+    // No /proc: ask ps for the state; a zombie's starts with Z.
+    try {
+      const r = spawnRun(["ps", "-o", "stat=", "-p", String(pid)]);
+      return !(r.code === 0 && r.stdout.trim().startsWith("Z"));
+    } catch {
+      return true;
+    }
   }
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");

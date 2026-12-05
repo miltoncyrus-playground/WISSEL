@@ -93,22 +93,67 @@ function freeGb(path: string): number | undefined {
   }
 }
 
-/** Available memory as Linux reports it (MemAvailable counts reclaimable
- *  cache), else what the OS calls free. */
-function memoryFreePct(): number {
+/** How memory is read, injectable so tests run the macOS path on Linux
+ *  with `platform: "darwin"`. */
+export interface MemoryProbes {
+  platform?: NodeJS.Platform;
+  /** /proc/meminfo's text; throws where there is none. */
+  meminfo?: () => string;
+  /** `vm_stat`'s output, or undefined when it can't run. */
+  vmStat?: () => string | undefined;
+  totalmem?: () => number;
+  freemem?: () => number;
+}
+
+/** Bytes macOS can hand out without paging, from `vm_stat`: free,
+ *  inactive and purgeable pages times the page size in its header
+ *  (docs/SDD-first-users.md §3.4). Undefined when the output isn't
+ *  vm_stat's. */
+export function parseVmStat(text: string): number | undefined {
+  const size = /page size of (\d+) bytes/.exec(text);
+  if (!size) return undefined;
+  const pages = (label: string): number | undefined => {
+    const m = new RegExp(`^Pages ${label}:\\s+(\\d+)\\.?\\s*$`, "m").exec(text);
+    return m ? Number(m[1]) : undefined;
+  };
+  const free = pages("free");
+  if (free === undefined) return undefined;
+  return (free + (pages("inactive") ?? 0) + (pages("purgeable") ?? 0)) * Number(size[1]);
+}
+
+function runVmStat(): string | undefined {
   try {
-    const m = /MemAvailable:\s+(\d+) kB/.exec(readFileSync("/proc/meminfo", "utf8"));
-    if (m) return (Number(m[1]) * 1024 * 100) / totalmem();
+    const r = Bun.spawnSync(["vm_stat"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    return r.exitCode === 0 ? r.stdout.toString() : undefined;
   } catch {
-    // not Linux
+    return undefined;
   }
-  return (freemem() * 100) / totalmem();
+}
+
+/** Available memory as a share of the total: Linux's MemAvailable (it
+ *  counts reclaimable cache); with no /proc/meminfo, vm_stat on macOS;
+ *  else what the OS calls free. */
+export function memoryFreePct(probes: MemoryProbes = {}): number {
+  const total = (probes.totalmem ?? totalmem)();
+  const platform = probes.platform ?? process.platform;
+  try {
+    const m = /MemAvailable:\s+(\d+) kB/.exec((probes.meminfo ?? (() => readFileSync("/proc/meminfo", "utf8")))());
+    if (m) return (Number(m[1]) * 1024 * 100) / total;
+  } catch {
+    // no /proc/meminfo
+  }
+  if (platform === "darwin") {
+    const text = (probes.vmStat ?? runVmStat)();
+    const bytes = text === undefined ? undefined : parseVmStat(text);
+    if (bytes !== undefined) return Math.min(100, (bytes * 100) / total);
+  }
+  return ((probes.freemem ?? freemem)() * 100) / total;
 }
 
 /** Reads the host now. `worktreesDisk` is where card worktrees live;
  *  `tempDirs` the temp directories cards write to. Unreadable paths are
  *  left out rather than counted as full. */
-export function readHost(worktreesDisk: string, tempDirs: string[]): HostReading {
+export function readHost(worktreesDisk: string, tempDirs: string[], memory: MemoryProbes = {}): HostReading {
   const disk: HostReading["disk"] = [];
   const main = freeGb(worktreesDisk);
   if (main !== undefined) disk.push({ path: worktreesDisk, freeGb: main, temp: false });
@@ -116,7 +161,7 @@ export function readHost(worktreesDisk: string, tempDirs: string[]): HostReading
     const f = freeGb(path);
     if (f !== undefined) disk.push({ path, freeGb: f, temp: true });
   }
-  return { load1: loadavg()[0] ?? 0, cores: availableParallelism(), memoryFreePct: memoryFreePct(), disk };
+  return { load1: loadavg()[0] ?? 0, cores: availableParallelism(), memoryFreePct: memoryFreePct(memory), disk };
 }
 
 /** What is short, one line each; empty when the host has room. */

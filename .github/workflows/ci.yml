@@ -56,8 +56,8 @@ jobs:
   # start the board, run one card with the stand-in `claude`, stop it.
   # Not a required check. No cache and no node_modules from this checkout:
   # scripts/fresh-clone-check.ts clones the commit into a temp folder with
-  # an empty HOME and installs there. macOS may fail until card F5 lands
-  # its process code, which removes continue-on-error.
+  # an empty HOME and installs there. macOS runs the real process code
+  # (crash recovery via ps/lsof, the host guard via vm_stat, §3.4).
   fresh-clone:
     name: fresh-clone (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,7 +66,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

@@ -8,7 +8,7 @@ import { SqliteBoard } from "../src/services/board.ts";
 import { Registry } from "../src/core/registry.ts";
 import { HarnessPool } from "../src/core/harness-pool.ts";
 import { OwnerTaskStore } from "../src/services/owner-tasks.ts";
-import { DEFAULT_THRESHOLDS, HOST_GUARD_TASK_TITLE, HostGuard, hostProblems, largestEntries, readHost, thresholdsFromEnv, type HostReading } from "../src/services/host-guard.ts";
+import { DEFAULT_THRESHOLDS, HOST_GUARD_TASK_TITLE, HostGuard, hostProblems, largestEntries, memoryFreePct, parseVmStat, readHost, thresholdsFromEnv, type HostReading } from "../src/services/host-guard.ts";
 import { projectTempDirs } from "../scripts/host-check.ts";
 
 // docs/SDD-coordinator.md §4.12, phase 1 card 6: below a threshold, hold
@@ -39,6 +39,46 @@ describe("thresholds and readings", () => {
     expect(r.cores).toBeGreaterThan(0);
     expect(r.memoryFreePct).toBeGreaterThan(0);
     expect(r.disk.map((d) => d.path)).toEqual([tmpdir(), tmpdir()]);
+  });
+
+  // Real `vm_stat` output from an Apple silicon Mac (16 KiB pages).
+  const VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                            200000.
+Pages inactive:                           50000.
+Pages speculative:                         3000.
+Pages throttled:                              0.
+Pages wired down:                         90000.
+Pages purgeable:                           2000.
+"Translation faults":                 123456789.
+Pages copy-on-write:                    4567890.
+`;
+
+  test("parseVmStat: (free + inactive + purgeable) x page size; not vm_stat output is undefined", () => {
+    expect(parseVmStat(VM_STAT)).toBe((10000 + 50000 + 2000) * 16384);
+    expect(parseVmStat(VM_STAT.replace("16384", "4096"))).toBe(62000 * 4096);
+    expect(parseVmStat(VM_STAT.replace(/^Pages purgeable.*$/m, ""))).toBe(60000 * 16384);
+    expect(parseVmStat("")).toBeUndefined();
+    expect(parseVmStat("Pages free: 12.")).toBeUndefined();
+    expect(parseVmStat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n")).toBeUndefined();
+  });
+
+  test("memoryFreePct on darwin: no /proc/meminfo, so it reads vm_stat; falls back to freemem when vm_stat can't run", () => {
+    const total = 16 * 1024 ** 3;
+    const noMeminfo = () => {
+      throw new Error("ENOENT: /proc/meminfo");
+    };
+    const darwin = { platform: "darwin" as const, meminfo: noMeminfo, totalmem: () => total, freemem: () => total / 10 };
+    expect(memoryFreePct({ ...darwin, vmStat: () => VM_STAT })).toBeCloseTo((62000 * 16384 * 100) / total, 6);
+    expect(memoryFreePct({ ...darwin, vmStat: () => undefined })).toBeCloseTo(10, 6);
+    expect(memoryFreePct({ ...darwin, vmStat: () => "garbage" })).toBeCloseTo(10, 6);
+    // Linux keeps MemAvailable, and never runs vm_stat.
+    let ran = false;
+    const linux = memoryFreePct({ platform: "linux", meminfo: () => "MemAvailable:    4194304 kB\n", totalmem: () => total, vmStat: () => ((ran = true), VM_STAT) });
+    expect(linux).toBeCloseTo(25, 6);
+    expect(ran).toBe(false);
+    // readHost passes the probes through.
+    expect(readHost(tmpdir(), [], { ...darwin, vmStat: () => VM_STAT }).memoryFreePct).toBeCloseTo((62000 * 16384 * 100) / total, 6);
   });
 
   test("largestEntries lists the biggest entries first", () => {
