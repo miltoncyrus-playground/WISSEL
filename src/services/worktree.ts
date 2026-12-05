@@ -25,6 +25,11 @@ import {
 export interface TaskWorktree {
   path: string;
   branch: string;
+  /** The commit the worktree's branch was created from, recorded when
+   *  createTaskWorktree made it (unset for a reused worktree, or one
+   *  from before 2026-12-05). worktreeHasChanges falls back to it when
+   *  the card has no merge target. */
+  base?: string;
 }
 
 export interface WorktreeOptions {
@@ -158,11 +163,13 @@ export async function createTaskWorktree(repo: string, worktreeKey: string, opts
   const existing = await opts.runner(["git", "worktree", "list", "--porcelain"], { cwd: repo });
   if (existing.exitCode === 0 && existing.stdout.includes(`worktree ${path}`)) {
     linkNodeModules(repo, path);
+    const kept = readBaseMarker(path);
+    const reused = { path, branch, ...(kept ? { base: kept } : {}) };
     // Reviewer, fixer and integrator passes land here and pay nothing.
     // Only a worktree whose own setup never finished runs it again.
-    if (!setupPending(path)) return { path, branch };
+    if (!setupPending(path)) return reused;
     const setup = await runWorktreeSetup(path, opts.setup, opts.setupRunner);
-    return "error" in setup ? setup : { path, branch };
+    return "error" in setup ? setup : reused;
   }
 
   let start = "HEAD";
@@ -171,13 +178,19 @@ export async function createTaskWorktree(repo: string, worktreeKey: string, opts
     if ("error" in ensured) return ensured;
     start = `refs/heads/${opts.baseRef}`;
   }
+  // The commit the branch starts from, so Close can tell the worktree's
+  // own commits even when the card has no merge target.
+  const startSha = await opts.runner(["git", "rev-parse", "--verify", "-q", `${start}^{commit}`], { cwd: repo }).catch(() => undefined);
+  const sha = startSha && startSha.exitCode === 0 ? startSha.stdout.trim() : "";
+  const base = /^[0-9a-f]{40,64}$/.test(sha) ? { base: sha } : {};
   const result = await opts.runner(["git", "worktree", "add", "-b", branch, path, start], { cwd: repo });
   if (result.exitCode !== 0) {
     return { error: `failed to create worktree for ${worktreeKey}: ${(result.stderr || result.stdout).trim()}` };
   }
   linkNodeModules(repo, path);
+  if (base.base) writeBaseMarker(path, base.base);
   const setup = await runWorktreeSetup(path, opts.setup, opts.setupRunner);
-  return "error" in setup ? setup : { path, branch };
+  return "error" in setup ? setup : { path, branch, ...base };
 }
 
 /** What a setup call did, for the caller's log line. */
@@ -244,6 +257,31 @@ export async function runWorktreeSetup(
 }
 
 /** True when a previous setup in this worktree started but never passed. */
+/** Keeps TaskWorktree.base in the worktree's own git dir, so a later run
+ *  that reuses the worktree (a pushback, a fix round) records it too. */
+const BASE_MARKER = "wissel-base";
+
+function writeBaseMarker(worktreePath: string, sha: string): void {
+  const gitDir = worktreeGitDir(worktreePath);
+  if (!gitDir) return;
+  try {
+    writeFileSync(join(gitDir, BASE_MARKER), `${sha}\n`);
+  } catch {
+    // Best effort: without it a reused worktree just has no recorded base.
+  }
+}
+
+function readBaseMarker(worktreePath: string): string | undefined {
+  const gitDir = worktreeGitDir(worktreePath);
+  if (!gitDir) return undefined;
+  try {
+    const sha = readFileSync(join(gitDir, BASE_MARKER), "utf8").trim();
+    return /^[0-9a-f]{40,64}$/.test(sha) ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function setupPending(worktreePath: string): boolean {
   const gitDir = worktreeGitDir(worktreePath);
   return !!gitDir && existsSync(join(gitDir, SETUP_PENDING_MARKER)) && !existsSync(join(gitDir, SETUP_DONE_MARKER));
@@ -1037,21 +1075,37 @@ export async function worktreeDiffFingerprint(runner: CommandRunner, path: strin
 /**
  * Whether the worktree at `path` holds anything a merge would land: an
  * uncommitted or untracked change (worktreeDiffFingerprint), or a commit
- * past `base`. false only when both are provably empty; undefined when
- * either can't be read (not a git worktree, `base` unknown), so a caller
- * never mistakes "can't tell" for "empty". Read-only.
+ * past the base. The base is the first of these that git can resolve:
+ * `base` (the card's merge target), `recordedBase` (the commit the
+ * worktree was created from, TaskWorktree.base), then the repo's default
+ * branch (origin's HEAD, else `main`, else `master`). false only when
+ * both are provably empty; undefined when either can't be read (not a
+ * git worktree, no base resolves), so a caller never mistakes "can't
+ * tell" for "empty". Read-only.
  */
-export async function worktreeHasChanges(runner: CommandRunner, path: string, base: string | undefined): Promise<boolean | undefined> {
+export async function worktreeHasChanges(runner: CommandRunner, path: string, base: string | undefined, recordedBase?: string): Promise<boolean | undefined> {
   // A missing cwd makes the spawn itself throw.
   if (!existsSync(path)) return undefined;
   const git = gitIn(runner);
   const inside = await git(path, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.ok) return undefined;
   if ((await worktreeDiffFingerprint(runner, path)) !== null) return true;
-  if (!base) return undefined;
-  const ahead = await git(path, ["rev-list", "--count", `${base}..HEAD`]);
+  const from = await resolveChangeBase(git, path, [base, recordedBase]);
+  if (!from) return undefined;
+  const ahead = await git(path, ["rev-list", "--count", `${from}..HEAD`]);
   if (!ahead.ok) return undefined;
   return Number(ahead.stdout.trim()) > 0;
+}
+
+/** The first of `given` that resolves to a commit in `path`, else the
+ *  repo's default branch: origin's HEAD, then `main`, then `master`. */
+async function resolveChangeBase(git: Git, path: string, given: (string | undefined)[]): Promise<string | undefined> {
+  const resolves = async (ref: string) => !ref.startsWith("-") && (await git(path, ["rev-parse", "--verify", "-q", `${ref}^{commit}`])).ok;
+  for (const ref of given) if (ref && (await resolves(ref))) return ref;
+  const originHead = await git(path, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]);
+  const defaults = [...(originHead.ok && originHead.stdout.trim() ? [originHead.stdout.trim()] : []), "main", "master"];
+  for (const ref of defaults) if (await resolves(ref)) return ref;
+  return undefined;
 }
 
 const REVIEWED_MARKER = "wissel-reviewed-diff";

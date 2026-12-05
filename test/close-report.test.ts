@@ -35,9 +35,10 @@ test("worktreeHasChanges: false only when nothing is uncommitted, untracked or c
   const { dir, wt } = await repoWithWorktree();
   try {
     expect(await worktreeHasChanges(runViaBun, wt, "main")).toBe(false);
-    // No base: an empty tree can't be told from committed work.
-    expect(await worktreeHasChanges(runViaBun, wt, undefined)).toBeUndefined();
-    expect(await worktreeHasChanges(runViaBun, wt, "no-such-branch")).toBeUndefined();
+    // No base, or one that doesn't resolve: the repo's default branch
+    // (main here) stands in (test/worktree.test.ts has the full chain).
+    expect(await worktreeHasChanges(runViaBun, wt, undefined)).toBe(false);
+    expect(await worktreeHasChanges(runViaBun, wt, "no-such-branch")).toBe(false);
 
     writeFileSync(join(wt, "new.txt"), "x\n");
     expect(await worktreeHasChanges(runViaBun, wt, "main")).toBe(true);

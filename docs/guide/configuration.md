@@ -80,6 +80,7 @@ straight away; turning it off stops it, turning it on starts it).
 | `mergeHealth` | `WISSEL_MERGE_HEALTH` | off | timer restarts | Detect repos left mid-merge (`.git/MERGE_HEAD`) and show a banner. Never auto-resolves. |
 | `mergeHealthIntervalHours` | `WISSEL_MERGE_HEALTH_INTERVAL_HOURS` | 1 | timer restarts | Merge-health check interval. |
 | `prWatch` | `WISSEL_PR_WATCH` | on | timer restarts | The PR watcher, which reads every delivered card's PR once a minute with `gh` (read-only). |
+| `stallAfterMinutes` | `WISSEL_STALL_AFTER` | 120 (2h) | next sweep | The stall watch, on the PR watcher's clock: a card that has sat in review, pending review, ready or inbox (not held) this long with no move, result or PR change gets one Needs you line naming what it waits on. It never acts on the card. The variable takes minutes or `2h`, `90m`, `1d`; `0` turns it off. |
 | `hostGuard` | `WISSEL_HOST_GUARD` | off | next reading | The host guard: new cards are held while the host is short of room, and an owner task says why. |
 | `hostGuardLoadPerCore` | `WISSEL_HOST_GUARD_LOAD_PER_CORE` | 3 | next reading | Hold when the 1-minute load reaches this many per core. |
 | `hostGuardMinMemoryPct` | `WISSEL_HOST_GUARD_MIN_MEMORY_PCT` | 20 | next reading | Hold when less than this share of memory is available. |

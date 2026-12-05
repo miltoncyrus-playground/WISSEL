@@ -23,12 +23,17 @@ import type { MergeContext } from "./worktree.ts";
 import { autoMergeAllowed, conflictIntegratorCards, conflictIntegratorState } from "../core/orchestrator.ts";
 import { mergeTask } from "./board-actions.ts";
 import { MERGE_FORWARD_LABEL } from "./merge-forward.ts";
+import { ConflictClose } from "./conflict-close.ts";
 
 export interface ConflictResumeDeps {
   board: Board;
   registry: Registry;
   merge: MergeContext;
   log?: (line: string) => void;
+  /** Closes conflict cards whose work has landed (conflict-close.ts), at
+   *  the end of each tick. Shared with the PR watcher in the server; made
+   *  from `board` and `merge` when not given. */
+  conflictClose?: ConflictClose;
 }
 
 /** What one card's look came to: "merged" when it landed (or was
@@ -50,8 +55,11 @@ export class ConflictResume {
   private running = false;
   /** taskId@head already merged again by this process. */
   private readonly tried = new Set<string>();
+  private readonly close: ConflictClose;
 
-  constructor(private readonly deps: ConflictResumeDeps) {}
+  constructor(private readonly deps: ConflictResumeDeps) {
+    this.close = deps.conflictClose ?? new ConflictClose({ board: deps.board, runner: deps.merge.runner, ...(deps.log ? { log: deps.log } : {}) });
+  }
 
   /** A card this sweep may merge again: waiting in review with no PR,
    *  not itself a follow-up card, its agent allowed to auto-merge. */
@@ -93,6 +101,8 @@ export class ConflictResume {
           out.push({ taskId: card.id, outcome: "failed", message: res.error });
         }
       }
+      // A card merged just now may have landed a conflict card's work.
+      await this.close.tick().catch((e) => log(`conflict close: ${(e as Error).message}`));
     } finally {
       this.running = false;
     }

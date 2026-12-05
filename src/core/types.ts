@@ -511,7 +511,7 @@ export interface Project {
 }
 
 /** Which needs-me state a card is in. See NeedsYou. */
-export type NeedsYouKind = "mcp-approval" | "grant-tools" | "escalated" | "merge-after" | "merge" | "blocked-on" | "review" | "report" | "failed" | "no-match" | "owner-task";
+export type NeedsYouKind = "mcp-approval" | "grant-tools" | "escalated" | "merge-after" | "merge" | "blocked-on" | "review" | "report" | "failed" | "no-match" | "owner-task" | "conflict-landed" | "stalled";
 
 /** Where a waiting card belongs. `human`: a decision only Milton can
  *  make; it always carries `why` and a non-empty `checklist`. `next-step`:
@@ -1018,7 +1018,7 @@ export interface TaskResult {
    *  reads this path instead of task.repo when present; `POST
    *  /tasks/:id/merge`/`/discard` act on it. Never set for a read-only
    *  run, or a dispatched task wissel never executed itself. */
-  worktree?: { path: string; branch: string };
+  worktree?: { path: string; branch: string; base?: string };
   /** The commit the merge path fast-forwarded task.repo to when this
    *  result's worktree landed (mergeTaskWorktree), with `mergedAt`.
    *  Written by Board.recordMerge, never by recordResult. Crash recovery
