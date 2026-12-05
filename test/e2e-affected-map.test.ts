@@ -27,6 +27,7 @@ const ALL_SPECS = [
   "projects.spec.ts",
   "schedules.spec.ts",
   "settings.spec.ts",
+  "setup-checks.spec.ts",
   "theme.spec.ts",
   "voice.spec.ts",
   "you.spec.ts",
@@ -172,6 +173,7 @@ describe("resolveAffectedSpecs", () => {
       "projects.spec.ts",
       "schedules.spec.ts",
       "settings.spec.ts",
+      "setup-checks.spec.ts",
       "theme.spec.ts",
     ]);
     expect(result.fullSuite).toBe(false);
@@ -185,6 +187,14 @@ describe("resolveAffectedSpecs", () => {
     }
     for (const path of ["src/core/instance-settings.ts", "src/services/instance-settings.ts"]) {
       expect(resolveAffectedSpecs([{ path }], ALL_SPECS).fullSuite).toBe(true);
+    }
+  });
+
+  test("board-checks.js (Setup > Checks) and setup-checks.ts resolve to setup-checks.spec.ts only", () => {
+    for (const path of ["src/api/public/board-checks.js", "src/api/public/board-checks.d.ts", "src/services/setup-checks.ts"]) {
+      const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
+      expect(result.specs).toEqual(["setup-checks.spec.ts"]);
+      expect(result.fullSuite).toBe(false);
     }
   });
 
@@ -220,6 +230,7 @@ describe("resolveAffectedSpecs", () => {
         "projects.spec.ts",
         "schedules.spec.ts",
         "settings.spec.ts",
+        "setup-checks.spec.ts",
         "theme.spec.ts",
       ]);
       expect(result.fullSuite).toBe(false);

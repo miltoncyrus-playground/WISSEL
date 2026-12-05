@@ -31,9 +31,16 @@ export type SandboxState = NonNullable<TaskResult["sandbox"]>;
 /** The startup preflight's verdict, shown on GET /version. */
 export interface SandboxStatus {
   state: SandboxState;
-  /** Why it isn't "on"; one line per problem, each with its fix. */
+  /** Why it isn't "on"; one line per problem. The fixes are the setup
+   *  checks' (src/services/setup-checks.ts, sandboxFixes). */
   problems: string[];
+  /** One code per problem, in the same order, so the setup checks can
+   *  give each its fix. Absent when there are no problems. */
+  codes?: SandboxProblemCode[];
 }
+
+/** What kind of problem a SandboxStatus line is. */
+export type SandboxProblemCode = "off" | "platform" | "no-bwrap" | "no-socat" | "apparmor-userns" | "bwrap-failed" | "nested-stock-profile" | "nested";
 
 /** Hosts every sandboxed command may reach: the npm registry (bun and
  *  npm install from it) and github.com. A project adds its own with
@@ -203,46 +210,35 @@ const NESTED_OUTER_ARGS = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/p
  * `disabled` (WISSEL_WRITE_SANDBOX=off) skips the probes: state "off".
  */
 export async function probeSandbox(probes: SandboxProbes = realProbes, disabled = false): Promise<SandboxStatus> {
-  if (disabled) return { state: "off", problems: ["turned off with WISSEL_WRITE_SANDBOX=off"] };
+  if (disabled) return { state: "off", problems: ["turned off with WISSEL_WRITE_SANDBOX=off"], codes: ["off"] };
   if (probes.platform === "darwin") return { state: "on", problems: [] };
-  if (probes.platform !== "linux") return { state: "unavailable", problems: [`the sandbox doesn't run on ${probes.platform}`] };
+  if (probes.platform !== "linux") return { state: "unavailable", problems: [`the sandbox doesn't run on ${probes.platform}`], codes: ["platform"] };
 
   const problems: string[] = [];
+  const codes: SandboxProblemCode[] = [];
+  const add = (code: SandboxProblemCode, problem: string) => {
+    codes.push(code);
+    problems.push(problem);
+  };
   const bwrap = probes.which("bwrap");
-  if (!bwrap) problems.push("bubblewrap is not installed (sudo apt-get install bubblewrap)");
-  if (!probes.which("socat")) problems.push("socat is not installed (sudo apt-get install socat)");
+  if (!bwrap) add("no-bwrap", "bubblewrap is not installed");
+  if (!probes.which("socat")) add("no-socat", "socat is not installed");
   if (bwrap) {
     const code = await probes.run([bwrap, "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "true"]);
     if (code !== 0) {
       const restricted = (await probes.readFile(APPARMOR_SYSCTL))?.trim() === "1";
-      problems.push(
-        restricted
-          ? "bwrap can't create user namespaces: kernel.apparmor_restrict_unprivileged_userns=1 and no AppArmor profile lets bwrap (add /etc/apparmor.d/bwrap, then sudo systemctl reload apparmor)"
-          : `bwrap can't create a sandbox here (exit ${code})`,
-      );
+      if (restricted) add("apparmor-userns", "bwrap can't create user namespaces: kernel.apparmor_restrict_unprivileged_userns=1 and no AppArmor profile lets bwrap");
+      else add("bwrap-failed", `bwrap can't create a sandbox here (exit ${code})`);
     }
   }
   if (bwrap && problems.length === 0) {
     const nested = await probes.run([bwrap, ...NESTED_OUTER_ARGS, bwrap, "--ro-bind", "/", "/", "--unshare-user", "true"]);
     if (nested !== 0) {
       const stock = (await probes.readFile(APPARMOR_STOCK_BWRAP_PROFILE)) !== null;
-      problems.push(
-        `bwrap works one level deep but not nested (exit ${nested}), and Claude Code's sandbox needs a namespace inside the sandbox, so every sandboxed Bash call would fail` +
-          (stock
-            ? `: ${APPARMOR_STOCK_BWRAP_PROFILE} removes the capabilities bwrap's children need. Write-tier Bash uses the allowlist (the project's verification commands) until that profile is changed, or set WISSEL_WRITE_SANDBOX=off to say so explicitly`
-            : `. Write-tier Bash uses the allowlist (the project's verification commands) until the host allows nested user namespaces, or set WISSEL_WRITE_SANDBOX=off to say so explicitly`),
-      );
+      const lead = `bwrap works one level deep but not nested (exit ${nested}), and Claude Code's sandbox needs a namespace inside the sandbox, so every sandboxed Bash call would fail`;
+      if (stock) add("nested-stock-profile", `${lead}: ${APPARMOR_STOCK_BWRAP_PROFILE} removes the capabilities bwrap's children need. Write-tier Bash uses the allowlist (the project's verification commands) until that profile is changed`);
+      else add("nested", `${lead}. Write-tier Bash uses the allowlist (the project's verification commands) until the host allows nested user namespaces`);
     }
   }
-  return problems.length === 0 ? { state: "on", problems: [] } : { state: "unavailable", problems };
-}
-
-/** The startup log line(s) for a preflight verdict. */
-export function sandboxStartupLines(status: SandboxStatus): string[] {
-  if (status.state === "on") return ["write-tier sandbox: on (Bash runs inside Claude Code's OS sandbox)"];
-  if (status.state === "off") return [`write-tier sandbox: off (${status.problems.join("; ")}), write-tier Bash uses the allowlist`];
-  return [
-    "!!! write-tier sandbox: UNAVAILABLE, write-tier Bash falls back to the allowlist (more permission denials) !!!",
-    ...status.problems.map((p) => `!!!   ${p}`),
-  ];
+  return problems.length === 0 ? { state: "on", problems: [] } : { state: "unavailable", problems, codes };
 }

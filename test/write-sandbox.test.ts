@@ -12,7 +12,6 @@ import {
   mergeAllowedDomains,
   probeSandbox,
   SANDBOX_ALLOWED_DOMAINS,
-  sandboxStartupLines,
   type SandboxProbes,
 } from "../src/executors/sandbox.ts";
 import { grantError, readProjectAllowRules } from "../src/core/allowed-tools.ts";
@@ -442,12 +441,13 @@ test("preflight: bwrap that works one level but not nested is unavailable, namin
   expect(status.problems[0]).toContain("works one level deep but not nested");
   expect(status.problems[0]).toContain("/etc/apparmor.d/bwrap-userns-restrict");
   expect(status.problems[0]).toContain("allowlist");
-  expect(status.problems[0]).toContain("WISSEL_WRITE_SANDBOX=off");
+  expect(status.codes).toEqual(["nested-stock-profile"]);
   expect(ran).toHaveLength(2);
   // Without the stock profile the message doesn't name one.
   const plain = await probeSandbox({ ...p, readFile: async (path) => (path.includes("apparmor_restrict") ? "0\n" : null), run: async (cmd) => (cmd.filter((a) => a.endsWith("bwrap")).length === 2 ? 1 : 0) });
   expect(plain.state).toBe("unavailable");
   expect(plain.problems[0]).not.toContain("bwrap-userns-restrict");
+  expect(plain.codes).toEqual(["nested"]);
 });
 
 test("preflight: a failed one-level check stops there, the nested check is not run", async () => {
@@ -457,15 +457,14 @@ test("preflight: a failed one-level check stops there, the nested check is not r
   expect(p.ran).toHaveLength(1);
 });
 
-test("preflight: missing bwrap and socat are each named with their install command", async () => {
+test("preflight: missing bwrap and socat are each named, with a code the setup checks give a fix", async () => {
   const status = await probeSandbox(probes({ bins: [] }));
   expect(status.state).toBe("unavailable");
-  expect(status.problems).toEqual([
-    "bubblewrap is not installed (sudo apt-get install bubblewrap)",
-    "socat is not installed (sudo apt-get install socat)",
-  ]);
+  expect(status.problems).toEqual(["bubblewrap is not installed", "socat is not installed"]);
+  expect(status.codes).toEqual(["no-bwrap", "no-socat"]);
   const noSocat = await probeSandbox(probes({ bins: ["bwrap"] }));
-  expect(noSocat.problems).toEqual(["socat is not installed (sudo apt-get install socat)"]);
+  expect(noSocat.problems).toEqual(["socat is not installed"]);
+  expect(noSocat.codes).toEqual(["no-socat"]);
 });
 
 test("preflight: the AppArmor userns restriction without a bwrap profile is detected", async () => {
@@ -473,26 +472,19 @@ test("preflight: the AppArmor userns restriction without a bwrap profile is dete
   expect(status.state).toBe("unavailable");
   expect(status.problems).toHaveLength(1);
   expect(status.problems[0]).toContain("kernel.apparmor_restrict_unprivileged_userns=1");
-  expect(status.problems[0]).toContain("/etc/apparmor.d/bwrap");
+  expect(status.codes).toEqual(["apparmor-userns"]);
   // Restriction on but the profile loaded: bwrap works, so it's on.
   expect((await probeSandbox(probes({ bwrapExit: 0, apparmor: "1\n" }))).state).toBe("on");
   // bwrap failing for another reason is reported with its exit code.
-  expect((await probeSandbox(probes({ bwrapExit: 2, apparmor: null }))).problems).toEqual(["bwrap can't create a sandbox here (exit 2)"]);
+  expect(await probeSandbox(probes({ bwrapExit: 2, apparmor: null }))).toEqual({ state: "unavailable", problems: ["bwrap can't create a sandbox here (exit 2)"], codes: ["bwrap-failed"] });
 });
 
 test("preflight: macOS is on, other platforms unavailable, WISSEL_WRITE_SANDBOX=off is off", async () => {
   expect((await probeSandbox(probes({ platform: "darwin", bins: [] }))).state).toBe("on");
-  expect(await probeSandbox(probes({ platform: "win32" }))).toEqual({ state: "unavailable", problems: ["the sandbox doesn't run on win32"] });
+  expect(await probeSandbox(probes({ platform: "win32" }))).toEqual({ state: "unavailable", problems: ["the sandbox doesn't run on win32"], codes: ["platform"] });
   const off = probes();
-  expect((await probeSandbox(off, true)).state).toBe("off");
+  expect(await probeSandbox(off, true)).toEqual({ state: "off", problems: ["turned off with WISSEL_WRITE_SANDBOX=off"], codes: ["off"] });
   expect(off.ran).toEqual([]);
-});
-
-test("startup lines: unavailable is loud and names every problem", () => {
-  expect(sandboxStartupLines(ON)[0]).toContain("on");
-  const lines = sandboxStartupLines({ state: "unavailable", problems: ["a", "b"] });
-  expect(lines[0]).toContain("UNAVAILABLE");
-  expect(lines.slice(1)).toEqual(["!!!   a", "!!!   b"]);
 });
 
 test("every write-tier agent's contract steers it to the file tools and plain test commands; readonly agents get none of it", async () => {
