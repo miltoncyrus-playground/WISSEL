@@ -115,6 +115,8 @@ export function sandboxFixes(platform: NodeJS.Platform, codes: SandboxProblemCod
     else if (code === "bwrap-failed") out.push("Allow unprivileged user namespaces on this host (sysctl kernel.unprivileged_userns_clone=1 where that setting exists)", offInstead);
     else if (code === "nested-stock-profile") out.push("Change /etc/apparmor.d/bwrap-userns-restrict so bwrap's children keep their capabilities, then sudo systemctl reload apparmor (docs/SDD-write-tier-sandbox.md)", offInstead);
     else if (code === "nested") out.push("Allow nested user namespaces on this host", offInstead);
+    else if (code === "no-sandbox-exec") out.push("sandbox-exec ships with macOS: check that /usr/bin/sandbox-exec is there (ls -l /usr/bin/sandbox-exec); a missing one means the macOS install needs repair", offInstead);
+    else if (code === "seatbelt-failed") out.push("Run sandbox-exec -p '(version 1)(allow default)' /usr/bin/true in a terminal to see why it fails; start the board outside any other sandbox (an app sandbox, a container, another sandbox-exec)", offInstead);
   }
   if (out.length > 0 && codes.some((c) => c !== "off" && c !== "platform")) out.push("Then restart the board");
   return [...new Set(out)];
@@ -219,8 +221,15 @@ async function checkGh(p: SetupProbes): Promise<SetupCheck> {
   return ok("gh", label, "signed in", needs);
 }
 
+/** What the sandbox is built from on each OS (docs/SDD-first-users.md §3.4). */
+export function sandboxLabel(platform: NodeJS.Platform): string {
+  if (platform === "darwin") return "The write-tier Bash sandbox (Seatbelt, part of macOS)";
+  if (platform === "linux") return "The write-tier Bash sandbox (bubblewrap, socat, AppArmor)";
+  return "The write-tier Bash sandbox";
+}
+
 async function checkSandbox(p: SetupProbes): Promise<SetupCheck> {
-  const label = "The write-tier Bash sandbox";
+  const label = sandboxLabel(p.platform);
   const needs = "write-tier cards run Bash in the OS sandbox (otherwise the allowlist, with more permission denials)";
   const status = await p.sandbox();
   if (status.state === "on") return ok("sandbox", label, p.platform === "darwin" ? "on (Seatbelt)" : "on (bubblewrap)", needs);

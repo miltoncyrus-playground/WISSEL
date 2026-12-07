@@ -7,7 +7,7 @@
  * allowed commands inside a pipe (`bun test 2>&1 | tail`), and so on,
  * because the only gate was an explicit `--allowedTools` prefix list
  * (card 494f87d6, 2026-10-17: 16 refusals in one run). With the sandbox
- * on, the operating system (bubblewrap on Linux) bounds what any Bash
+ * on, the operating system (bubblewrap on Linux, Seatbelt on macOS) bounds what any Bash
  * command can write, read and reach, so Claude Code approves sandboxed
  * Bash without a prompt (`autoAllowBashIfSandboxed`).
  *
@@ -18,6 +18,7 @@
  * and a repository's own .claude/settings.json cannot loosen it.
  */
 
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TaskResult } from "../core/types.ts";
@@ -40,7 +41,19 @@ export interface SandboxStatus {
 }
 
 /** What kind of problem a SandboxStatus line is. */
-export type SandboxProblemCode = "off" | "platform" | "no-bwrap" | "no-socat" | "apparmor-userns" | "bwrap-failed" | "nested-stock-profile" | "nested";
+export type SandboxProblemCode =
+  | "off"
+  | "platform"
+  // Linux (bubblewrap):
+  | "no-bwrap"
+  | "no-socat"
+  | "apparmor-userns"
+  | "bwrap-failed"
+  | "nested-stock-profile"
+  | "nested"
+  // macOS (Seatbelt):
+  | "no-sandbox-exec"
+  | "seatbelt-failed";
 
 /** Hosts every sandboxed command may reach: the npm registry (bun and
  *  npm install from it) and github.com. A project adds its own with
@@ -145,11 +158,14 @@ export interface SandboxProbes {
   readFile: (path: string) => Promise<string | null>;
   /** Exit code of a short command (no shell). */
   run: (cmd: string[]) => Promise<number>;
+  /** True when the path exists (macOS: /usr/bin/sandbox-exec). */
+  exists: (path: string) => boolean;
 }
 
 export const realProbes: SandboxProbes = {
   platform: process.platform,
   which: (bin) => Bun.which(bin),
+  exists: (path) => existsSync(path),
   readFile: async (path) => {
     try {
       return await readFile(path, "utf8");
@@ -207,11 +223,14 @@ const NESTED_OUTER_ARGS = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/p
  * 2026-10-23 on a host with the unconfined /etc/apparmor.d/bwrap
  * profile, where the live check had passed).
  *
+ * macOS uses Seatbelt instead (probeSeatbelt): no bubblewrap, socat or
+ * AppArmor.
+ *
  * `disabled` (WISSEL_WRITE_SANDBOX=off) skips the probes: state "off".
  */
 export async function probeSandbox(probes: SandboxProbes = realProbes, disabled = false): Promise<SandboxStatus> {
   if (disabled) return { state: "off", problems: ["turned off with WISSEL_WRITE_SANDBOX=off"], codes: ["off"] };
-  if (probes.platform === "darwin") return { state: "on", problems: [] };
+  if (probes.platform === "darwin") return probeSeatbelt(probes);
   if (probes.platform !== "linux") return { state: "unavailable", problems: [`the sandbox doesn't run on ${probes.platform}`], codes: ["platform"] };
 
   const problems: string[] = [];
@@ -241,4 +260,27 @@ export async function probeSandbox(probes: SandboxProbes = realProbes, disabled 
     }
   }
   return problems.length === 0 ? { state: "on", problems: [] } : { state: "unavailable", problems, codes };
+}
+
+/** Where macOS keeps Seatbelt's command-line front end. */
+export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/** The smallest profile that must apply: allow everything, run `true`. */
+export const SEATBELT_CHECK = [SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"];
+
+/**
+ * macOS: Claude Code's Bash sandbox is Seatbelt (`sandbox-exec`, part of
+ * the OS), so it needs no bubblewrap, socat or AppArmor. On when
+ * /usr/bin/sandbox-exec exists and a one-line profile runs; that last
+ * part fails where Seatbelt can't apply a profile (the board itself
+ * already inside a sandbox, for one). docs/SDD-first-users.md §3.4.
+ */
+async function probeSeatbelt(probes: SandboxProbes): Promise<SandboxStatus> {
+  if (!probes.exists(SANDBOX_EXEC)) {
+    return { state: "unavailable", problems: [`${SANDBOX_EXEC} is missing, and Claude Code's macOS sandbox (Seatbelt) needs it`], codes: ["no-sandbox-exec"] };
+  }
+  const code = await probes.run(SEATBELT_CHECK);
+  if (code !== 0) {
+    return { state: "unavailable", problems: [`sandbox-exec can't apply a profile here (exit ${code})`], codes: ["seatbelt-failed"] };
+  }
+  return { state: "on", problems: [] };
 }

@@ -30,7 +30,9 @@ test("worktreeDiffFingerprint: null on a clean tree, ignores empty sandbox stubs
     writeFileSync(join(dir, ".bashrc"), ""); // a sandbox mount point, not work
     mkdirSync(join(dir, ".claude"), { recursive: true });
     writeFileSync(join(dir, ".claude", "settings.local.json"), "");
-    expect(await worktreeDiffFingerprint(runViaBun, dir)).toBeNull();
+    expect(await worktreeDiffFingerprint(runViaBun, dir, "linux")).toBeNull();
+    // Off Linux there are no bwrap mount points, so the same files are work.
+    expect(await worktreeDiffFingerprint(runViaBun, dir, "darwin")).toMatch(/^[0-9a-f]{64}$/);
 
     writeFileSync(join(dir, "a.txt"), "changed\n");
     const one = await worktreeDiffFingerprint(runViaBun, dir);
