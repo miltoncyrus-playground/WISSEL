@@ -148,6 +148,36 @@ test("a 429 session-limit failure surfaces retryAfter and the real actualCost, i
   expect(new Date(result.retryAfter!).toISOString().endsWith("Z")).toBe(true);
 });
 
+// Regression, 2026-12-05: conflict integrator d96be5a7 got this with exit
+// 0 and no api_error_status, was marked failed, and the board took that as
+// the integrator giving up: 590 resolve-conflict decisions followed.
+test("an is_error usage-limit result with exit 0 (no 429) is rescheduled too, not failed", async () => {
+  const result = await runClaude({
+    runner: stub({
+      stdout: JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "You've hit your 5-hour limit · resets 1pm (UTC) · out of usage credits", total_cost_usd: 0 }),
+      stderr: "",
+      exitCode: 0,
+    }),
+    task,
+    agent: plainAgent,
+    permissionMode: "plan",
+  });
+  expect(result.ok).toBe(false);
+  expect(result.retryAfter).toBeDefined();
+  expect(result.summary).toContain("session limit hit");
+});
+
+test("an is_error result that only mentions a limit, with no reset time, is still a plain failure", async () => {
+  const result = await runClaude({
+    runner: stub({ stdout: JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "The rate limit in config.ts is wrong; I could not fix it." }), stderr: "", exitCode: 0 }),
+    task,
+    agent: plainAgent,
+    permissionMode: "plan",
+  });
+  expect(result.ok).toBe(false);
+  expect(result.retryAfter).toBeUndefined();
+});
+
 // Regression: the exact stdout shape reviewer task 0d8a648c produced live
 // (2026-10-04) — a stream-json run whose background Bash task was killed
 // AFTER the 429 result line, so the result wasn't the last line. Before

@@ -39,6 +39,7 @@ import { detectSupervisor, RestartWhenIdle } from "../services/restart-when-idle
 import { HostGuard, readHost, thresholdsFromEnv, hostGuardOn } from "../services/host-guard.ts";
 import { PR_WATCH_INTERVAL_MS, PrWatcher } from "../services/pr-watcher.ts";
 import { MERGE_FORWARD_LABEL, mergeForward } from "../services/merge-forward.ts";
+import { CONFLICT_KEY_LABEL_PREFIX, conflictCapTask, conflictDecisionGate, conflictQuestionOpen } from "../services/conflict-decisions.ts";
 import { ConflictResume } from "../services/conflict-resume.ts";
 import { ConflictClose } from "../services/conflict-close.ts";
 import { StallWatch } from "../services/stall-watch.ts";
@@ -955,25 +956,34 @@ export function createApp(
     if (!r.ok) console.error(`harness limit: owner task not raised: ${r.error}`);
   };
   /** Starts a decision card: the router sends it to the decider agent. */
-  const startDecisionCard = async (kind: ImplementedKind, workstreamId: string, projectId: string | undefined, context: string, subjectId?: string) => {
+  const startDecisionCard = async (kind: ImplementedKind, workstreamId: string, projectId: string | undefined, context: string, subjectId?: string, extraLabels: string[] = []) => {
     const project = projectId ? (await projects.list()).find((x) => x.id === projectId) : undefined;
     return board.create({
       title: `Decide ${kind}${subjectId ? ` for ${subjectId.slice(0, 8)}` : ""}`,
       body: decisionBrief(kind, context),
-      labels: [DECISION_LABEL, `decision:${kind}`, ...(subjectId ? [`subject:${subjectId}`] : [])],
+      labels: [DECISION_LABEL, `decision:${kind}`, ...(subjectId ? [`subject:${subjectId}`] : []), ...extraLabels],
       ...(project ? { repo: project.path } : {}),
       workstreamId,
     });
   };
   // The conflict integrator gave up on a merge-forward (§4.4): one
-  // resolve-conflict decision per card at a time.
-  const onConflictGaveUp = async (card: TaskCard, reason: string, detail: string) => {
+  // resolve-conflict decision per give-up, none while the owner is
+  // already asked, and at most MAX_CONFLICT_DECISIONS per card
+  // (src/services/conflict-decisions.ts).
+  const onConflictGaveUp = async (card: TaskCard, reason: string, detail: string, key: string) => {
     const ws = card.workstreamId ? workstreams?.get(card.workstreamId) : undefined;
     if (!ws) return;
-    const live = (await board.list()).some((t) => t.labels.includes("decision:resolve-conflict") && t.labels.includes(`subject:${card.id}`) && !t.archivedAt && t.status !== "done" && t.status !== "failed");
-    if (live) return;
+    const open = ownerTasks?.list("open") ?? [];
+    const gate = conflictDecisionGate(await board.list(), card.id, key, conflictQuestionOpen(open, card));
+    if (!gate.start) {
+      if (gate.reason === "capped" && ownerTasks) {
+        const task = conflictCapTask(card, gate.count);
+        if (!open.some((t) => t.title === task.title)) await ownerTasks.create({ ...task, blocks: [card.id] });
+      }
+      return;
+    }
     const project = (await projects.list()).find((x) => x.path === card.repo);
-    await startDecisionCard("resolve-conflict", ws.id, project?.id, `Merging main into the PR${card.pr ? ` #${card.pr.number}` : ""} of "${card.title}" conflicts, and ${reason}.\n\nWhat the merge said:\n${detail.slice(0, 6000)}\n\nThe card's brief:\n${card.body.slice(0, 3000)}`, card.id);
+    await startDecisionCard("resolve-conflict", ws.id, project?.id, `Merging main into the PR${card.pr ? ` #${card.pr.number}` : ""} of "${card.title}" conflicts, and ${reason}.\n\nWhat the merge said:\n${detail.slice(0, 6000)}\n\nThe card's brief:\n${card.body.slice(0, 3000)}`, card.id, [`${CONFLICT_KEY_LABEL_PREFIX}${key}`]);
   };
   board.events?.on("event", (e: BoardEvent) => {
     const ev = boardInboxEvent(e);
@@ -1040,7 +1050,7 @@ export function createApp(
       for (const ev of prInboxEvents(e, ws)) dispatcher?.push(ev);
     },
     // A dirty PR is brought up to date with main (card 10).
-    onDirty: (card) => mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d) => onConflictGaveUp(c, r, d) }, card),
+    onDirty: (card) => mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d, k) => onConflictGaveUp(c, r, d, k) }, card),
   });
   // An auto-merge that conflicted, with no PR yet, merges again once its
   // conflict integrator has finished (src/services/conflict-resume.ts).
@@ -1221,7 +1231,7 @@ export function createApp(
                 return r.ok ? `conflict question raised: owner task ${r.task.id}` : `conflict question: ${r.error}`;
               }
               if (!subject) throw new Error("triage-red needs the card it is about");
-              if (out.verdict === "retry") return `retry: ${await mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d) => onConflictGaveUp(c, r, d) }, subject)}`;
+              if (out.verdict === "retry") return `retry: ${await mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d, k) => onConflictGaveUp(c, r, d, k) }, subject)}`;
               if (out.verdict === "fix-round") return `fix round: ${await pushBackGateFailure(board as Board, subject, `Triage: ${out.reason}`)}`;
               const r = await ownerTasks!.create({ title: `Spec question: ${subject.title}`, why: `The gates stay red and triage says the brief can't be met as written: ${out.reason}`, steps: ["Answer the question in the card's brief", "Retry the card, or dismiss this"], blocks: [] });
               return r.ok ? `spec question raised: owner task ${r.task.id}` : `spec question: ${r.error}`;
@@ -1229,14 +1239,18 @@ export function createApp(
             "pr.merge-forward": async (a) => {
               const card = typeof a.payload?.taskId === "string" ? await board.get(a.payload.taskId) : undefined;
               if (!card) throw new Error("pr.merge-forward needs payload.taskId of a delivered card");
-              return `merge forward: ${await mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d) => onConflictGaveUp(c, r, d) }, card)}`;
+              return `merge forward: ${await mergeForward({ board: board as Board, registry, merge: mergeContext, onGaveUp: (c, r, d, k) => onConflictGaveUp(c, r, d, k) }, card)}`;
             },
           },
           ask: async (a, record, forWhom) => {
             if (!ownerTasks) return undefined;
             // What it would do, in words: the decider's proposal and its
             // reason, not the action's JSON.
+            // A decision's subject card goes in blocks, so a later give-up
+            // on the same card can see the question is still open.
+            const subject = a.kind === "decision" && typeof a.payload?.subjectId === "string" ? [a.payload.subjectId] : [];
             const r = await ownerTasks.create({
+              blocks: subject,
               title: `Wissel asks ${forWhom}: ${a.kind}${a.decisionKind ? ` (${a.decisionKind})` : ""}`,
               why: [`The gate (rule: ${record.rule}) wants ${forWhom} to decide before Wissel does this:`, ...describeProposal(a as never)].join("\n"),
               steps: [

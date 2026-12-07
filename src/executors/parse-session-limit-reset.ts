@@ -37,3 +37,14 @@ export function parseSessionLimitReset(resultText: string, now: Date = new Date(
   }
   return reset;
 }
+
+/**
+ * Whether a claude result's text is a usage-limit refusal ("You've hit
+ * your session limit", "You've hit your 5-hour limit", "...weekly limit")
+ * rather than the run's own answer. Narrow on purpose: only "hit your
+ * ... limit" with a "resets <time>" after it, the shape
+ * parseSessionLimitReset reads.
+ */
+export function isUsageLimitText(resultText: string): boolean {
+  return /\bhit your\b[^\n·]{0,40}\blimit\b/i.test(resultText) && parseSessionLimitReset(resultText) !== null;
+}
