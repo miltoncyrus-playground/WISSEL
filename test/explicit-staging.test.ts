@@ -64,7 +64,7 @@ test("an empty sandbox stub dropped first is never staged; a clean tree stages n
   try {
     writeFileSync(join(dir, ".mcp.json"), "");
     writeFileSync(join(dir, "edit.txt"), "after\n");
-    expect(await dropSandboxStubs(runViaBun, dir)).toEqual([".mcp.json"]);
+    expect(await dropSandboxStubs(runViaBun, dir, "linux")).toEqual([".mcp.json"]);
     const staged = await stageWorktreeChanges(runViaBun, dir);
     expect(staged.ok && staged.staged).toEqual(["edit.txt"]);
     git(["commit", "-q", "-m", "x"], dir);
