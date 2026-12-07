@@ -400,6 +400,7 @@ function probes(over: Partial<SandboxProbes> & { bins?: string[]; bwrapExit?: nu
   return {
     platform: over.platform ?? "linux",
     which: over.which ?? ((b) => (bins.includes(b) ? `/usr/bin/${b}` : null)),
+    exists: over.exists ?? (() => true),
     readFile: over.readFile ?? (async () => (over.apparmor === undefined ? "0\n" : over.apparmor)),
     run:
       over.run ??

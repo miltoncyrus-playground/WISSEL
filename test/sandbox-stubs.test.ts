@@ -29,10 +29,26 @@ async function repoWith(setup: (dir: string) => void): Promise<string> {
 
 test("isSandboxStubPath matches the sandbox's mount points and nothing else", () => {
   for (const p of [".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile", ".gitconfig", ".gitmodules", ".ripgreprc", ".mcp.json", ".claude/settings.local.json", ".claude/launch.json", ".claude/loop.md", ".claude/scheduled_tasks.json", ".claude/agents/x", ".claude/skills/a/b.md", ".vscode/settings.json", ".idea/workspace.xml"]) {
-    expect(isSandboxStubPath(p)).toBe(true);
+    expect(isSandboxStubPath(p, "linux")).toBe(true);
+    // Only bwrap makes mount points: macOS's Seatbelt doesn't (SDD-first-users §3.4).
+    expect(isSandboxStubPath(p, "darwin")).toBe(false);
   }
   for (const p of ["src/.bashrc", "bashrc", ".bashrc.bak", ".claude/settings.json", ".claude/agentsx", "a.txt", ".github/workflows/ci.yml", "docs/.mcp.json"]) {
-    expect(isSandboxStubPath(p)).toBe(false);
+    expect(isSandboxStubPath(p, "linux")).toBe(false);
+  }
+});
+
+test("dropSandboxStubs removes nothing off Linux: an empty .bashrc there is the agent's own file", async () => {
+  const dir = await repoWith((d) => {
+    writeFileSync(join(d, ".bashrc"), "");
+    writeFileSync(join(d, ".mcp.json"), "");
+  });
+  try {
+    expect(await dropSandboxStubs(runViaBun, dir, "darwin")).toEqual([]);
+    expect(existsSync(join(dir, ".bashrc"))).toBe(true);
+    expect(existsSync(join(dir, ".mcp.json"))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -51,7 +67,7 @@ test("dropSandboxStubs removes only untracked, empty sandbox stubs before a merg
     writeFileSync(join(d, "a.txt"), "changed\n");
   });
   try {
-    const removed = await dropSandboxStubs(runViaBun, dir);
+    const removed = await dropSandboxStubs(runViaBun, dir, "linux");
     expect(removed.sort()).toEqual([".bash_profile", ".bashrc", ".claude/settings.local.json", ".gitmodules", ".mcp.json", ".vscode/settings.json"]);
     for (const f of removed) expect(existsSync(join(dir, f))).toBe(false);
     expect(existsSync(join(dir, ".zshrc"))).toBe(true);
@@ -68,14 +84,14 @@ test("dropSandboxStubs removes only untracked, empty sandbox stubs before a merg
 test("dropSandboxStubs is a no-op on a clean worktree and on a path that is not a repo", async () => {
   const dir = await repoWith(() => {});
   try {
-    expect(await dropSandboxStubs(runViaBun, dir)).toEqual([]);
+    expect(await dropSandboxStubs(runViaBun, dir, "linux")).toEqual([]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
   const notRepo = await mkdtemp(join(tmpdir(), "wissel-stubs-norepo-"));
   try {
     writeFileSync(join(notRepo, ".bashrc"), "");
-    expect(await dropSandboxStubs(runViaBun, notRepo)).toEqual([]);
+    expect(await dropSandboxStubs(runViaBun, notRepo, "linux")).toEqual([]);
     expect(existsSync(join(notRepo, ".bashrc"))).toBe(true);
   } finally {
     await rm(notRepo, { recursive: true, force: true });
