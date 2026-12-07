@@ -96,10 +96,25 @@ function missingDocs(readme: string, root: string): string[] {
 }
 
 describe("README.md", () => {
-  test("first line under the title is the personal research project notice", () => {
+  // docs/SDD-first-users.md §3.6: the top says what Wissel is, and an
+  // honest line that it is early and changes often follows.
+  test("opens with what Wissel is, then the early-and-changing notice", () => {
     const line = firstBodyLine(README).toLowerCase();
-    expect(line).toContain("personal research project");
-    expect(line).toMatch(/chang\w* .*break/);
+    expect(line).toContain("board");
+    expect(line).toContain("claude code");
+    expect(README.toLowerCase()).not.toContain("personal research project");
+    expect(README).toMatch(/early and changes often.*break/);
+  });
+
+  // docs/SDD-first-users.md §7: the README states plainly which accounts
+  // are supported.
+  test("names the supported accounts and the install command", () => {
+    expect(README).toContain("signed in to `claude`");
+    expect(README).toContain("ANTHROPIC_API_KEY");
+    expect(README).toContain("scripts/install.sh | sh");
+    expect(README).toContain("sh scripts/install.sh");
+    expect(README.indexOf("## Requirements")).toBeLessThan(README.indexOf("## Install"));
+    expect(README.indexOf("## Install")).toBeLessThan(README.indexOf("## Your first card"));
   });
 
   test("every `bun run <name>` is a real package.json script", () => {
@@ -134,8 +149,8 @@ describe("README.md", () => {
 });
 
 describe("README checks catch drift", () => {
-  test("a missing notice fails", () => {
-    expect(firstBodyLine("# wissel\n\nRoutes tasks to agents.\n")).not.toContain("personal research project");
+  test("an opening that doesn't say what Wissel is fails", () => {
+    expect(firstBodyLine("# wissel\n\nPersonal research project.\n").toLowerCase()).not.toContain("claude code");
   });
 
   test("a fake script fails, and editor scripts only count inside `cd pipeline-editor`", () => {
