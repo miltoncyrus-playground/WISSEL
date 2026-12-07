@@ -66,6 +66,52 @@ test("falls back to the derived id as the label when no email is reported", asyn
   }
 });
 
+// macOS (2026-12-07, the owner's Mac): the Keychain sign-in shows only to
+// plain `claude`; with CLAUDE_CONFIG_DIR=~/.claude it reads as signed out.
+function macStatus(email: string): CommandRunner {
+  return async (_cmd, opts) => {
+    const signedIn = opts.env?.CLAUDE_CONFIG_DIR === undefined;
+    return { stdout: JSON.stringify(signedIn ? { loggedIn: true, email } : { loggedIn: false }), stderr: "", exitCode: 0 };
+  };
+}
+
+test("macOS: ~/.claude signed out by its path but signed in to plain claude is the `claude` account, with no CLAUDE_CONFIG_DIR", async () => {
+  const home = await fakeHome([".claude", ".claude-personal"]);
+  try {
+    const harnesses = await discoverHarnesses({ runner: macStatus("me@example.com"), homeDir: home });
+    expect(harnesses).toEqual([{ id: "claude", tool: "claude-cli", label: "Claude — me@example.com", enabled: true }]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("Linux: when ~/.claude is found by its path, plain claude is not asked and no second `claude` appears", async () => {
+  const home = await fakeHome([".claude"]);
+  try {
+    const calls: (string | undefined)[] = [];
+    const runner: CommandRunner = async (_cmd, opts) => {
+      calls.push(opts.env?.CLAUDE_CONFIG_DIR);
+      return { stdout: JSON.stringify({ loggedIn: true, email: "me@example.com" }), stderr: "", exitCode: 0 };
+    };
+    const harnesses = await discoverHarnesses({ runner, homeDir: home });
+    expect(harnesses.map((h) => h.id)).toEqual(["claude"]);
+    expect(harnesses[0]!.env).toEqual({ CLAUDE_CONFIG_DIR: join(home, ".claude") });
+    expect(calls).toEqual([join(home, ".claude")]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("no ~/.claude folder: plain claude is not asked", async () => {
+  const home = await fakeHome([".claude-work"]);
+  try {
+    const harnesses = await discoverHarnesses({ runner: macStatus("me@example.com"), homeDir: home });
+    expect(harnesses).toEqual([]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("an unreadable $HOME degrades to zero discovered harnesses, never a throw", async () => {
   const harnesses = await discoverHarnesses({ homeDir: "/definitely/does/not/exist", runner: async () => ({ stdout: "", stderr: "", exitCode: 0 }) });
   expect(harnesses).toEqual([]);
