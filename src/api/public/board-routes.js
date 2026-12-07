@@ -33,6 +33,7 @@ var BOARD_ROUTES = {
   "setup/members": { page: "membersPage", nav: "setup/members" },
   "setup/audit": { page: "auditPage", nav: "setup/audit" },
   "setup/settings": { page: "settingsPage", nav: "setup/settings" },
+  "setup/checks": { page: "checksPage", nav: "setup/checks" },
 };
 
 // Old URLs that are no longer pages. `#/new` was the New task view until

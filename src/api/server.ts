@@ -86,7 +86,8 @@ import { parseSubagentRuns, settleSubagentRuns, summarizeSubagentRuns } from "..
 import { buildPipelineRunSummary } from "../services/pipeline-run-summary.ts";
 import { ReadOnlyExecutor } from "../executors/readonly.ts";
 import { WriteExecutor } from "../executors/write.ts";
-import { harnessConfigDirs, probeSandbox, sandboxStartupLines, type SandboxStatus } from "../executors/sandbox.ts";
+import { harnessConfigDirs, probeSandbox, type SandboxStatus } from "../executors/sandbox.ts";
+import { realSetupProbes, runSetupChecks, setupStartupLines, syncSetupOwnerTask, writeSandboxTurnedOff, type SetupProbes } from "../services/setup-checks.ts";
 import { ApiExecutor } from "../executors/anthropic-api.ts";
 import { CodexReadOnlyExecutor } from "../executors/codex-readonly.ts";
 import { CodexWriteExecutor } from "../executors/codex-write.ts";
@@ -166,6 +167,9 @@ import { envLockedError, InstanceSettings } from "../services/instance-settings.
 import type { Executor, NeedsYou, PipelineGraph, RoutingDecision, TaskCard, TaskResult } from "../core/types.ts";
 
 const PUBLIC_DIR = new URL("./public/", import.meta.url);
+/** This checkout: the setup checks read its package.json, manifest and
+ *  front-end builds. */
+const REPO_ROOT = Bun.fileURLToPath(new URL("../../", import.meta.url));
 
 /** A setting's value in the confirm message's words. */
 function settingText(v: unknown): string {
@@ -376,6 +380,10 @@ export interface CreateAppOptions {
    *  on GET /version as `writeSandbox`. Undefined (tests, other
    *  callers) means "off": write-tier Bash uses the allowlist. */
   writeSandbox?: SandboxStatus;
+  /** The setup checks' probes for GET /setup/checks
+   *  (docs/SDD-first-users.md §3.2). Defaults to the real host, with
+   *  harnessesPath as the harness manifest. */
+  setupProbes?: SetupProbes;
   /** Extra read-denied paths for that sandbox (every harness's config
    *  dir, the board database). See WriteExecutorOptions.sandboxDenyRead. */
   writeSandboxDenyRead?: string[];
@@ -648,6 +656,7 @@ export function createApp(
   // before the agent starts; looked up per run, like the merge gate.
   const worktreeSetupFor = (repo: string) => projects.worktreeSetupFor(repo);
   const writeSandbox: SandboxStatus = opts.writeSandbox ?? { state: "off", problems: [] };
+  let setupProbes = opts.setupProbes;
   const writeExecutor = () =>
     new WriteExecutor({
       memoryPath: opts.memoryPath,
@@ -1718,6 +1727,10 @@ export function createApp(
       if (url.pathname === "/board-settings.js" && req.method === "GET") {
         return new Response(Bun.file(new URL("board-settings.js", PUBLIC_DIR)));
       }
+      // Setup > Checks (docs/SDD-first-users.md §3.2).
+      if (url.pathname === "/board-checks.js" && req.method === "GET") {
+        return new Response(Bun.file(new URL("board-checks.js", PUBLIC_DIR)));
+      }
       if (url.pathname === "/board-dock.js" && req.method === "GET") {
         return new Response(Bun.file(new URL("board-dock.js", PUBLIC_DIR)));
       }
@@ -2118,6 +2131,20 @@ export function createApp(
       // setting and the start-up-only list; a change or a reset takes a
       // confirm step, and the confirmed call is a policy revision (the
       // front door bumps it, POLICY_ACTION_KINDS).
+      // Setup checks (docs/SDD-first-users.md §3.2): a fresh pass on every
+      // call (Setup > Checks' Run again), which also raises or clears the
+      // "can't run any card" owner task. board.read, like every read.
+      if (url.pathname === "/setup/checks" && req.method === "GET") {
+        // The sandbox line reports the verdict write-tier Bash runs under
+        // (probed at start-up), not a fresh probe: installing socat shows
+        // OK only after the restart that puts it to use.
+        setupProbes ??= realSetupProbes({ root: REPO_ROOT, harnessesPath });
+        if (opts.writeSandbox) setupProbes = { ...setupProbes, sandbox: async () => writeSandbox };
+        const checks = await runSetupChecks(setupProbes);
+        if (ownerTasks) await syncSetupOwnerTask(ownerTasks, checks).catch((e) => console.error((e as Error).message));
+        return json(checks);
+      }
+
       if (url.pathname === "/settings" && req.method === "GET") {
         if (!instanceSettings) return json({ error: "settings need the board database" }, 503);
         return json({ settings: instanceSettings.describe(), startupOnly });
@@ -3693,7 +3720,7 @@ if (import.meta.main) {
   // once (bubblewrap, socat, AppArmor userns); "unavailable" falls back
   // to the allowlist and is logged loudly below and on GET /version.
   // WISSEL_WRITE_SANDBOX=off turns it off. docs/SDD-write-tier-sandbox.md.
-  const writeSandbox = await probeSandbox(undefined, ["0", "false", "off"].includes(process.env.WISSEL_WRITE_SANDBOX ?? ""));
+  const writeSandbox = await probeSandbox(undefined, writeSandboxTurnedOff(process.env));
   const writeSandboxDenyRead = [...harnessConfigDirs(harnesses.all().map((h) => h.env)), `${dbPath}*`];
 
   // Instance settings (docs/SDD-settings-tab.md §4.2): the environment is
@@ -3852,12 +3879,23 @@ if (import.meta.main) {
   }
   if (conciergeScript) console.log(`ask: scripted concierge from ${conciergeScript} (WISSEL_CONCIERGE_SCRIPT), no model calls`);
   console.log(`wissel board api on ${bind.hostname}:${port} (db: ${dbPath})`);
+  // "Off" is the supervisor setup check's warning line below.
   const supervisor = detectSupervisor(process.env);
-  console.log(supervisor ? `restart when idle: available (supervisor: ${supervisor})` : "restart when idle: off, nothing would start Wissel again (run it under systemd, launchd or `bun run serve:supervised`)");
+  if (supervisor) console.log(`restart when idle: available (supervisor: ${supervisor})`);
   if (bind.open) console.error(bind.warning);
   const v = getVersionInfo();
   console.log(`version: ${v.commitShort}${v.dirty ? "+dirty" : ""} (${v.branch})`);
-  for (const line of sandboxStartupLines(writeSandbox)) (writeSandbox.state === "unavailable" ? console.error : console.log)(line);
+  // The setup checks (docs/SDD-first-users.md §3.2): one line per Missing
+  // or Warning check (the sandbox's among them, with the verdict probed
+  // above), and the "can't run any card" owner task raised or cleared.
+  // In the background, so a slow `gh auth status` doesn't hold start-up.
+  void runSetupChecks(realSetupProbes({ root: REPO_ROOT, harnessesPath, sandbox: async () => writeSandbox }))
+    .then(async (checks) => {
+      for (const { line, missing } of setupStartupLines(checks)) (missing ? console.error : console.log)(line);
+      if (!checks.some((c) => c.state !== "ok")) console.log("setup: every check is OK");
+      await syncSetupOwnerTask(new OwnerTaskStore(board.db, board), checks);
+    })
+    .catch((e) => console.error(`setup checks: ${(e as Error).message}`));
   console.log(
     instanceSettings.get("orchestrator")
       ? `wissel orchestrator running${instanceSettings.get("executeWriteTier") ? " — executing write-tier work locally, no agetor handoff" : ""}`

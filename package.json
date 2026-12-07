@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "description": "Routes tasks to a fleet of agents and skills.",
+  "engines": {
+    "bun": ">=1.3.0"
+  },
   "scripts": {
     "dev": "bun run --watch src/api/server.ts",
     "serve": "bun run build:editor && bun run build:app && bun run src/api/server.ts",
@@ -13,6 +16,7 @@
     "build:app": "cd app && npm run build",
     "setup": "bun install && (cd app && bun install) && (cd pipeline-editor && bun install) && bun run build:editor && bun run build:app",
     "fresh-clone:check": "bun run scripts/fresh-clone-check.ts",
+    "doctor": "bun run scripts/doctor.ts",
     "agents": "bun run src/cli.ts agents",
     "why": "bun run src/cli.ts why",
     "team": "bun run src/cli.ts team",
