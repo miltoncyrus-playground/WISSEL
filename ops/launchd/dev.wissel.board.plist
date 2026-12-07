@@ -4,7 +4,7 @@
   Wissel's board as a launchd user agent on macOS
   (docs/SDD-first-users.md §3.3 step 4 and §3.4).
 
-  A template: the installer (scripts/install.sh, with its service option) fills in
+  A template: the installer (sh scripts/install.sh with its service flag) fills in
   __WISSEL_DIR__ (the checkout), __BUN__ (the bun binary), __PATH__ and
   __HOME__, and writes it to ~/Library/LaunchAgents/dev.wissel.board.plist.
   See ops/launchd/README.md for doing it by hand.

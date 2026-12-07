@@ -1,0 +1,35 @@
+# Wissel's board as a systemd user unit on Linux
+# (docs/SDD-first-users.md §3.3 step 4).
+#
+# A template: `sh scripts/install.sh --service` fills in __WISSEL_DIR__
+# (the checkout), __BUN__ (the bun binary) and __PATH__, and writes it to
+# ~/.config/systemd/user/wissel.service. See ops/systemd/README.md for
+# doing it by hand.
+#
+# - Restart=on-failure with RestartForceExitStatus=75: exit 75 (restart
+#   when idle, src/services/restart-when-idle.ts) and crashes start Wissel
+#   again; a clean stop doesn't.
+# - KillMode=process: stopping or restarting the unit signals only the
+#   board, so the tmux server it started (the coordinator's tmux host) and
+#   its sessions survive.
+# - SuccessExitStatus=143: the board exits 128+15 after SIGTERM once its
+#   agents are stopped, which is a clean stop.
+
+[Unit]
+Description=Wissel board
+
+[Service]
+Type=simple
+WorkingDirectory=__WISSEL_DIR__
+ExecStart="__BUN__" run serve
+Environment="PATH=__PATH__"
+Environment=WISSEL_SUPERVISOR=systemd
+Restart=on-failure
+RestartForceExitStatus=75
+SuccessExitStatus=143
+RestartSec=5
+KillMode=process
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

@@ -264,9 +264,14 @@ describe("each check", () => {
     expect((await check("supervisor", { platform: "darwin", files: [plist] })).state).toBe("ok");
     const linux = await check("supervisor");
     expect(linux.state).toBe("warning");
-    expect(linux.fix![0]).toBe("bun run serve:supervised");
+    // The fix leads with the installer's --service (§3.3).
+    expect(linux.fix![0]).toMatch(/^sh .*scripts\/install\.sh --service$/);
+    expect(linux.fix![1]).toContain("ops/systemd/wissel.service");
     expect(linux.fix![1]).toContain("RestartForceExitStatus=75");
-    expect((await check("supervisor", { platform: "darwin" })).fix![1]).toContain("KeepAlive.SuccessfulExit=false");
+    expect(linux.fix![2]).toContain("bun run serve:supervised");
+    const mac = await check("supervisor", { platform: "darwin" });
+    expect(mac.fix![0]).toMatch(/^sh .*scripts\/install\.sh --service$/);
+    expect(mac.fix![1]).toContain("KeepAlive.SuccessfulExit=false");
   });
 
   test("exposure: ok on loopback or with sign-in, missing when open with no sign-in", async () => {

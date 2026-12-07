@@ -1,8 +1,9 @@
 # launchd user agent (macOS)
 
 `dev.wissel.board.plist` runs the board as a launchd user agent
-(docs/SDD-first-users.md §3.3 step 4, §3.4). The installer's service
-option fills it in and loads it. By hand, from the checkout:
+(docs/SDD-first-users.md §3.3 step 4, §3.4).
+`sh scripts/install.sh --service` fills it in, writes it to
+`~/Library/LaunchAgents` and loads it. By hand, from the checkout:
 
 ```sh
 sed -e "s|__WISSEL_DIR__|$PWD|g" \
