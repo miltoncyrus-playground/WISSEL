@@ -237,7 +237,10 @@ describe.skipIf(!HAVE_TMUX || !HAVE_CURL)("the hooks in a tmux session", () => {
     expect(row.busy).toBe(false);
     expect(row.lastTurnAt).toBeDefined();
     expect(row.transcriptPath).toBe(join(t.dir, "cfg", "projects", t.folder.replace(/[^a-zA-Z0-9]/g, "-"), `${row.sessionId}.jsonl`));
-    // Every hook so far reached the board and got its answer.
+    // Every hook so far reached the board and got its answer. The board
+    // goes live when the Stop hook reaches it; the stand-in logs that hook
+    // only once its curl returns, a moment later (flaky in CI on #102).
+    await waitFor(() => t.log().filter((e) => e.event === "hook").length >= 3, 10_000, "the Stop hook's own log line");
     const hooks = t.log().filter((e) => e.event === "hook");
     expect(hooks.map((h) => h.hook)).toEqual(["SessionStart", "UserPromptSubmit", "Stop"]);
     for (const h of hooks) expect([h.hook, h.status, h.stdout]).toEqual([h.hook, 0, "{}"]);
