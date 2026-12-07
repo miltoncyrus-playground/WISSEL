@@ -394,7 +394,7 @@ describe("the host", () => {
       await waitFor(() => t.host.row(t.ws.id).state === "live", "live");
       const env = t.envs[0]!;
       expect(env.WISSEL_TOKEN).toStartWith("wso_");
-      expect(env).toMatchObject({ WISSEL_API_URL: "http://localhost:3000", WISSEL_WORKSTREAM_ID: t.ws.id, ANTHROPIC_API_KEY: "" });
+      expect(env).toMatchObject({ WISSEL_API_URL: "http://localhost:3000", WISSEL_WORKSTREAM_ID: t.ws.id, ANTHROPIC_API_KEY: "", ENABLE_TOOL_SEARCH: "false" });
       expect(t.auth(env.WISSEL_TOKEN)).toMatchObject({ principal: { id: coordinatorPrincipalId(t.ws.id), kind: "service" }, coordinatorOf: t.ws.id });
       expect(t.identity.coordinatorTokenLive(t.ws.id)).toBe(true);
 

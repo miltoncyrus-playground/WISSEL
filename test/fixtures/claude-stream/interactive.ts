@@ -77,7 +77,7 @@ export async function runInteractive(argv: string[], script: InteractiveScript, 
   mkdirSync(dirname(transcriptPath), { recursive: true });
 
   // What the pane's env holds, so a test sees the token came in with -e.
-  log({ event: "env", WISSEL_TOKEN: process.env.WISSEL_TOKEN ?? null, WISSEL_WORKSTREAM_ID: process.env.WISSEL_WORKSTREAM_ID ?? null, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null });
+  log({ event: "env", WISSEL_TOKEN: process.env.WISSEL_TOKEN ?? null, WISSEL_WORKSTREAM_ID: process.env.WISSEL_WORKSTREAM_ID ?? null, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null, ENABLE_TOOL_SEARCH: process.env.ENABLE_TOOL_SEARCH ?? null });
   const write = (s: string) => process.stdout.write(s);
   const say = (s: string) => write(`${s.replace(/\n/g, "\r\n")}\r\n`);
 

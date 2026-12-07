@@ -47,7 +47,7 @@ import { harnessLimitOf } from "../core/harness-limit.ts";
 import type { NewOwnerTask } from "./owner-tasks.ts";
 import type { NewTranscriptEntry } from "./coordinator-transcript.ts";
 import { TranscriptTail, type TailUsage, type WisselInput } from "./coordinator-transcript-tail.ts";
-import { COORDINATOR_ALLOWED_TOOLS, CRASH_BACKOFF_MS, EVENTS_HEADER, MCP_CONFIG_FILE, MCP_SERVER_PATH, NOTE_TOOL, OWNER_MESSAGE_HEADER, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
+import { COORDINATOR_ALLOWED_TOOLS, COORDINATOR_SESSION_ENV, CRASH_BACKOFF_MS, EVENTS_HEADER, MCP_CONFIG_FILE, MCP_SERVER_PATH, NOTE_TOOL, OWNER_MESSAGE_HEADER, mcpConfigFor, type CoordinatorSessionDeps, type CoordinatorSessionRow, type StartOutcome } from "./coordinator-session.ts";
 import type { Workstream } from "./workstreams.ts";
 import { detectSupervisor, type Supervisor } from "./restart-when-idle.ts";
 
@@ -632,7 +632,7 @@ export class TmuxSessionHost {
     }
     // The harness env and the token go in with -e on new-session, never on
     // claude's command line. Empty values keep the board's own out.
-    const env: Record<string, string> = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: id, ...(this.ctx.deps.extraEnv ?? {}) };
+    const env: Record<string, string> = { ...(harness.env ?? {}), ...COORDINATOR_SESSION_ENV, ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: id, ...(this.ctx.deps.extraEnv ?? {}) };
     const cmd = [...(this.ctx.deps.command ?? ["claude"]), ...(resumeId ? ["--resume", resumeId] : ["--session-id", sessionId]), "-n", `wissel coordinator: ${ws.name}`.slice(0, 80), "--settings", hooksFile, "--mcp-config", mcpConfig, "--strict-mcp-config", "--allowedTools", COORDINATOR_ALLOWED_TOOLS, "--append-system-prompt-file", briefingFile];
     if (harness.model) cmd.push("--model", harness.model);
     if (!resumeId) cmd.push(FIRST_TURN);
