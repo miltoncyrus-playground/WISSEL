@@ -45,14 +45,37 @@ export async function integratorGaveUp(board: Board, card: Pick<TaskCard, "id">)
   return undefined;
 }
 
+/** Marks the merge-forward card that reported a give-up, with the
+ *  conflict it was about: `gave-up:<integrator 8>@<PR head 12>`. */
+export const GAVE_UP_LABEL_PREFIX = "gave-up:";
+
+/** Which give-up this is: the latest conflict integrator card and the
+ *  card's PR head. A new integrator card, or a new head (a fix round
+ *  delivered), is a new give-up; the same pair is the same one. */
+export async function gaveUpKey(board: Board, card: Pick<TaskCard, "id" | "pr">): Promise<string> {
+  const cards = await conflictIntegratorCards(board, card);
+  const latest = cards[cards.length - 1];
+  const head = (await board.get(card.id))?.pr?.head ?? card.pr?.head ?? "";
+  return `${latest ? latest.id.slice(0, 8) : "none"}@${head.slice(0, 12)}`;
+}
+
+/** Whether this give-up was already reported (a merge-forward card
+ *  carries its label). 2026-12-05: nothing remembered it, so every PR
+ *  watch tick made a new merge-forward card that failed on the same
+ *  unfinished merge and started a new resolve-conflict decision, 590
+ *  model calls for one conflict. */
+export async function gaveUpReported(board: Board, card: Pick<TaskCard, "id">, key: string): Promise<boolean> {
+  return (await board.list()).some((t) => t.parentTaskId === card.id && t.labels.includes(MERGE_FORWARD_LABEL) && t.labels.includes(`${GAVE_UP_LABEL_PREFIX}${key}`));
+}
+
 export interface MergeForwardDeps {
   board: Board;
   registry: Registry;
   merge: MergeContext;
   log?: (line: string) => void;
-  /** Called once when the conflict integrator gives up (§4.4): starts a
+  /** Called once per give-up (§4.4; `key` is gaveUpKey's): starts a
    *  resolve-conflict decision. */
-  onGaveUp?: (card: TaskCard, reason: string, detail: string) => Promise<unknown>;
+  onGaveUp?: (card: TaskCard, reason: string, detail: string, key: string) => Promise<unknown>;
 }
 
 /** The live merge-forward card for `card` (not done, failed or archived). */
@@ -105,17 +128,27 @@ export async function mergeForward(deps: MergeForwardDeps, card: TaskCard): Prom
   const log = deps.log ?? console.log;
   let mf = await liveMergeForward(board, card);
   if (mf && mf.status !== "review") return "busy";
+  // Fails the merge-forward card once for this give-up, marks it with
+  // the give-up's key, and starts the decision.
+  const reportGaveUp = async (card_: TaskCard, mfCard: TaskCard, gaveUp: string, detail: string): Promise<"gave-up"> => {
+    const key = await gaveUpKey(board, card_);
+    await board.updateFields(mfCard.id, { labels: [...mfCard.labels.filter((l) => !l.startsWith(GAVE_UP_LABEL_PREFIX)), `${GAVE_UP_LABEL_PREFIX}${key}`] });
+    await board.recordResult({ taskId: mfCard.id, agentId: MERGE_FORWARD_OWNER, ok: false, summary: `Stopped: ${gaveUp}. A resolve-conflict decision decides what happens next.\n\n${detail}` });
+    await board.move(mfCard.id, "failed");
+    await deps.onGaveUp?.(card_, gaveUp, detail, key).catch((e) => log(`merge forward: resolve-conflict for ${card_.title} failed: ${(e as Error).message}`));
+    return "gave-up";
+  };
   if (mf) {
     const integrator = await conflictIntegratorState(board, card);
     if (!integrator.finished) {
       const gaveUp = await integratorGaveUp(board, card);
       if (!gaveUp) return "waiting";
-      const detail = (await board.getResult(mf.id))?.summary ?? "";
-      await board.recordResult({ taskId: mf.id, agentId: MERGE_FORWARD_OWNER, ok: false, summary: `Stopped: ${gaveUp}. A resolve-conflict decision decides what happens next.\n\n${detail}` });
-      await board.move(mf.id, "failed");
-      await deps.onGaveUp?.(card, gaveUp, detail).catch((e) => log(`merge forward: resolve-conflict for ${card.title} failed: ${(e as Error).message}`));
-      return "gave-up";
+      return reportGaveUp(card, mf, gaveUp, (await board.getResult(mf.id))?.summary ?? "");
     }
+  } else if ((await integratorGaveUp(board, card)) && (await gaveUpReported(board, card, await gaveUpKey(board, card)))) {
+    // Already reported, and nothing changed since (no new integrator
+    // card, no new head): wait for the decision or the owner, quietly.
+    return "gave-up";
   }
   const worktree = (await board.getResult(card.id))?.worktree;
   if (!mf) {
@@ -152,11 +185,7 @@ export async function mergeForward(deps: MergeForwardDeps, card: TaskCard): Prom
     await afterMergeAttempt(board, deps.registry, card, worktree, res);
     // Past the integrator cap the card escalates instead of getting one.
     const gaveUp = await integratorGaveUp(board, card);
-    if (gaveUp) {
-      await finish("failed", false, `Stopped: ${gaveUp}. A resolve-conflict decision decides what happens next.\n\n${res.message}`);
-      await deps.onGaveUp?.(card, gaveUp, res.message).catch((e) => log(`merge forward: resolve-conflict for ${card.title} failed: ${(e as Error).message}`));
-      return "gave-up";
-    }
+    if (gaveUp) return reportGaveUp(card, (await board.get(mf.id)) ?? mf, gaveUp, res.message);
     await finish("review", false, `Main conflicts with this PR; a conflict integrator card resolves it in the worktree, then this runs again.\n\n${res.message}`);
     return "waiting";
   }
