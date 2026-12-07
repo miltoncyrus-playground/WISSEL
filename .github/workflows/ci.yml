@@ -37,6 +37,10 @@ jobs:
         run: |
           git config --global user.name "wissel-ci"
           git config --global user.email "wissel-ci@users.noreply.github.com"
+      # The installer is POSIX sh (docs/SDD-first-users.md §3.3); shellcheck
+      # comes with the ubuntu runner. Its end-to-end test is fresh-clone.
+      - name: Shellcheck the installer
+        run: shellcheck --shell=sh scripts/install.sh
       - name: Typecheck
         run: bun run typecheck
       - name: Unit tests
