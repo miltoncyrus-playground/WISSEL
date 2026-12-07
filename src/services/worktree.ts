@@ -1023,8 +1023,12 @@ export const SANDBOX_STUB_PATHS: readonly string[] = [
   ".idea/",
 ];
 
-/** True for a repo-relative path the sandbox uses as a mount point. */
-export function isSandboxStubPath(rel: string): boolean {
+/** True for a repo-relative path the sandbox uses as a mount point.
+ *  Only bwrap (Linux) makes them: macOS's Seatbelt mounts nothing, so
+ *  off Linux an empty `.bashrc` is the agent's own file and is kept
+ *  (docs/SDD-first-users.md §3.4). */
+export function isSandboxStubPath(rel: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "linux") return false;
   return SANDBOX_STUB_PATHS.some((p) => (p.endsWith("/") ? rel.startsWith(p) : rel === p));
 }
 
@@ -1035,10 +1039,11 @@ export function isSandboxStubPath(rel: string): boolean {
  * really wrote `.mcp.json`) or any tracked file is never touched; empty
  * directories need nothing, since git never stages them. Returns the
  * repo-relative paths removed. A failing `git status` (not a repo, gone)
- * removes nothing.
+ * removes nothing. Off Linux there are no stubs, so it removes nothing
+ * and doesn't run git.
  */
-export async function dropSandboxStubs(runner: CommandRunner, worktreePath: string): Promise<string[]> {
-  return dropStubsWith(gitIn(runner), worktreePath);
+export async function dropSandboxStubs(runner: CommandRunner, worktreePath: string, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  return dropStubsWith(gitIn(runner), worktreePath, platform);
 }
 
 /**
@@ -1049,7 +1054,7 @@ export async function dropSandboxStubs(runner: CommandRunner, worktreePath: stri
  * never touches the index. Used by the review guard
  * (src/core/orchestrator.ts reviewGuardDecision).
  */
-export async function worktreeDiffFingerprint(runner: CommandRunner, path: string): Promise<string | null> {
+export async function worktreeDiffFingerprint(runner: CommandRunner, path: string, platform: NodeJS.Platform = process.platform): Promise<string | null> {
   const git = gitIn(runner);
   const diff = await git(path, ["diff", "HEAD", "--binary", "--no-color", "--no-ext-diff"]);
   if (!diff.ok) return null;
@@ -1061,7 +1066,7 @@ export async function worktreeDiffFingerprint(runner: CommandRunner, path: strin
     try {
       const st = statSync(abs);
       if (!st.isFile()) continue;
-      if (st.size === 0 && isSandboxStubPath(rel)) continue;
+      if (st.size === 0 && isSandboxStubPath(rel, platform)) continue;
     } catch {
       continue;
     }
@@ -1138,14 +1143,15 @@ export async function writeReviewedFingerprint(runner: CommandRunner, path: stri
   }
 }
 
-async function dropStubsWith(git: Git, worktreePath: string): Promise<string[]> {
+async function dropStubsWith(git: Git, worktreePath: string, platform: NodeJS.Platform = process.platform): Promise<string[]> {
+  if (platform !== "linux") return [];
   const status = await git(worktreePath, ["status", "--porcelain", "--untracked-files=all", "-z"]);
   if (!status.ok) return [];
   const removed: string[] = [];
   for (const entry of status.stdout.split("\0")) {
     if (!entry.startsWith("?? ")) continue;
     const rel = entry.slice(3);
-    if (!isSandboxStubPath(rel)) continue;
+    if (!isSandboxStubPath(rel, platform)) continue;
     const abs = join(worktreePath, rel);
     try {
       const st = statSync(abs);

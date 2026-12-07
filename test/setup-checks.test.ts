@@ -207,9 +207,36 @@ describe("each check", () => {
     expect(off.state).toBe("warning");
     expect(off.fix![0]).toContain("Unset WISSEL_WRITE_SANDBOX");
     // Every non-ok sandbox line carries a fix: the fresh-clone check requires it.
-    for (const code of ["platform", "bwrap-failed", "nested"] as const) {
+    for (const code of ["platform", "bwrap-failed", "nested", "no-sandbox-exec", "seatbelt-failed"] as const) {
       expect((await check("sandbox", { sandbox: async () => ({ state: "unavailable", problems: ["x"], codes: [code] }) })).fix!.length).toBeGreaterThan(0);
     }
+  });
+
+  test("sandbox, per OS: Seatbelt on macOS, bubblewrap, socat and AppArmor on Linux, each with its own fix lines", async () => {
+    const linux = await check("sandbox");
+    expect(linux.label).toBe("The write-tier Bash sandbox (bubblewrap, socat, AppArmor)");
+    const mac = await check("sandbox", { platform: "darwin" });
+    expect(mac).toMatchObject({ state: "ok", label: "The write-tier Bash sandbox (Seatbelt, part of macOS)", detail: "on (Seatbelt)" });
+
+    const noExec = await check("sandbox", { platform: "darwin", sandbox: async () => ({ state: "unavailable", problems: ["/usr/bin/sandbox-exec is missing"], codes: ["no-sandbox-exec"] }) });
+    expect(noExec.state).toBe("warning");
+    expect(noExec.detail).toBe("unavailable: /usr/bin/sandbox-exec is missing");
+    expect(noExec.fix![0]).toContain("ls -l /usr/bin/sandbox-exec");
+    expect(noExec.fix).toContain("Or set WISSEL_WRITE_SANDBOX=off to use the allowlist on purpose");
+    expect(noExec.fix!.at(-1)).toBe("Then restart the board");
+    const failed = await check("sandbox", { platform: "darwin", sandbox: async () => ({ state: "unavailable", problems: ["sandbox-exec can't apply a profile here (exit 71)"], codes: ["seatbelt-failed"] }) });
+    expect(failed.fix![0]).toContain("sandbox-exec -p '(version 1)(allow default)' /usr/bin/true");
+    // No Linux package or AppArmor line on a Mac.
+    for (const f of [...noExec.fix!, ...failed.fix!]) {
+      expect(f).not.toMatch(/bubblewrap|socat|apparmor|apt-get|brew/i);
+    }
+    // ...and no Seatbelt line on Linux.
+    const linuxFix = (await check("sandbox", { sandbox: async () => ({ state: "unavailable", problems: ["x"], codes: ["no-bwrap", "no-socat", "apparmor-userns"] }) })).fix!;
+    expect(linuxFix.join(" ")).toContain("apt-get install bubblewrap");
+    expect(linuxFix.join(" ")).toContain("apt-get install socat");
+    expect(linuxFix.join(" ")).toContain("/etc/apparmor.d/bwrap");
+    expect(linuxFix.join(" ")).not.toContain("sandbox-exec");
+    expect((await check("sandbox", { platform: "win32" })).label).toBe("The write-tier Bash sandbox");
   });
 
   test("tmux: ok, a warning when missing, with the package line per OS", async () => {
