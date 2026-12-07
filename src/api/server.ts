@@ -59,7 +59,7 @@ import { ActionExecutor, EXECUTOR_FLUSH_MS, OutboundQueue, type ExecutorAction }
 import { boardInboxEvent, InboxDispatcher, InboxStore, prInboxEvents, sessionStage, triageRedTurn, type InboxHandler, type SessionInbox } from "../services/inbox.ts";
 import { coordinatorCredentials, CoordinatorSessionHost, CoordinatorSessionStore, scriptedSessionDeps, TICK_MS as COORDINATOR_TICK_MS, type CoordinatorSessionDeps } from "../services/coordinator-session.ts";
 import { attachCommand, coordinatorToolAllowed, preToolUseDeny, tmuxSessionName, Tmux, type SessionHookInput } from "../services/coordinator-tmux.ts";
-import { TerminalBridge, terminalSockets, type TerminalSocketData } from "../services/terminal-bridge.ts";
+import { noTerminalReason, TerminalBridge, terminalSockets, type TerminalSocketData } from "../services/terminal-bridge.ts";
 import { CoordinatorTranscript, TRANSCRIPT_PAGE, type TranscriptEntry } from "../services/coordinator-transcript.ts";
 
 /** What each inbox kind does today. Until the gate (card 14) and decision
@@ -3860,6 +3860,7 @@ if (import.meta.main) {
         const row = sessionHostForTerminal?.row(id);
         return row?.host === "tmux" ? row.tmuxSession : undefined;
       },
+      whyNoSession: (id) => noTerminalReason(placeWorkstreams.get(id)?.coordinator?.host, sessionHostForTerminal?.row(id)),
       record: (id, entry) => sessionHostForTerminal?.record(id, entry),
     },
   });
