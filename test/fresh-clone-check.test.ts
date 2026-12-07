@@ -8,9 +8,8 @@ import { boardEnv, exitedCleanly, installCommand, judgeSetupChecks, readTierCard
 
 const root = join(import.meta.dir, "..");
 
-test("installs with bun run setup until the installer exists, then with install.sh --no-service", () => {
-  expect(installCommand(false)).toEqual(["bun", "run", "setup"]);
-  expect(installCommand(true)).toEqual(["sh", "scripts/install.sh", "--no-service"]);
+test("installs with install.sh --no-service, as a new user would", () => {
+  expect(installCommand()).toEqual(["sh", "scripts/install.sh", "--no-service"]);
 });
 
 test("the board env: temp HOME, stand-in first on PATH, orchestrator on, no ambient WISSEL_* or keys", () => {

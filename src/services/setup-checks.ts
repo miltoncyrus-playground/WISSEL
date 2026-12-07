@@ -267,10 +267,19 @@ function checkSupervisor(p: SetupProbes): SetupCheck {
   if (running) return ok("supervisor", label, `running under ${running}`, needs);
   const file = serviceFile(p.platform, p.home);
   if (p.exists(file)) return ok("supervisor", label, `service installed: ${file}`, needs);
+  // The installer's --service writes the unit or agent (docs/SDD-first-users.md §3.3).
   const fix =
     p.platform === "darwin"
-      ? ["bun run serve:supervised", `Or a launchd agent at ${file} with KeepAlive.SuccessfulExit=false and AbandonProcessGroup=true`]
-      : ["bun run serve:supervised", `Or a systemd user unit at ${file} with Restart=on-failure, RestartForceExitStatus=75 and KillMode=process, then systemctl --user enable --now wissel`];
+      ? [
+          `sh ${join(p.root, "scripts", "install.sh")} --service`,
+          `Or by hand: a launchd agent at ${file} from ops/launchd/dev.wissel.board.plist (KeepAlive.SuccessfulExit=false, AbandonProcessGroup=true)`,
+          "Or start the board with: bun run serve:supervised",
+        ]
+      : [
+          `sh ${join(p.root, "scripts", "install.sh")} --service`,
+          `Or by hand: a systemd user unit at ${file} from ops/systemd/wissel.service (Restart=on-failure, RestartForceExitStatus=75, KillMode=process), then systemctl --user enable --now wissel`,
+          "Or start the board with: bun run serve:supervised",
+        ];
   return { id: "supervisor", label, state: "warning", detail: "nothing restarts Wissel, so restart when idle is off", fix, needs };
 }
 

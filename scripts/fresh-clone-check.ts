@@ -6,8 +6,9 @@
  *
  * 1. Clones this checkout's commit into a temp folder, with HOME set to a
  *    new empty temp folder.
- * 2. Installs (see `installCommand`: `bun run setup` until the installer
- *    lands, then `sh scripts/install.sh --no-service`).
+ * 2. Installs as a new user would, with `sh scripts/install.sh
+ *    --no-service` (`installCommand`, §3.3). This run is the installer's
+ *    end-to-end test.
  * 3. Puts the hermetic e2e stand-in `claude` (e2e/fixtures/bin/claude)
  *    first on PATH, and makes a `.claude` profile, which the stand-in
  *    reports as signed in.
@@ -27,16 +28,13 @@ import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-/** The installer F3 adds (docs/SDD-first-users.md §3.3). */
+/** The installer (docs/SDD-first-users.md §3.3). */
 export const INSTALLER_PATH = "scripts/install.sh";
 
-/**
- * The seam for F3: once `scripts/install.sh` exists in the clone, the
- * check runs it with `--no-service`, as a new user would. Until then it
- * runs `bun run setup`, the installer's step 2.
- */
-export function installCommand(hasInstaller: boolean): string[] {
-  return hasInstaller ? ["sh", INSTALLER_PATH, "--no-service"] : ["bun", "run", "setup"];
+/** The install step: the installer from the clone, with no service (the
+ *  check starts the board itself, and CI has no user session bus). */
+export function installCommand(): string[] {
+  return ["sh", INSTALLER_PATH, "--no-service"];
 }
 
 /**
@@ -204,7 +202,8 @@ async function main(): Promise<number> {
     const installEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined) installEnv[k] = v;
     installEnv.HOME = home;
-    await run(installCommand(existsSync(join(clone, INSTALLER_PATH))), { cwd: clone, env: installEnv });
+    if (!existsSync(join(clone, INSTALLER_PATH))) throw new CheckFailed(`no installer at ${INSTALLER_PATH} in the clone`);
+    await run(installCommand(), { cwd: clone, env: installEnv });
 
     // 3. The stand-in `claude` and a profile it reports as signed in.
     const standInBin = join(clone, "e2e", "fixtures", "bin");

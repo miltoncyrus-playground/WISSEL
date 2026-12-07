@@ -1,5 +1,35 @@
 # systemd user units
 
+## The board: `wissel.service`
+
+`wissel.service` runs the board as a systemd user unit
+(docs/SDD-first-users.md §3.3 step 4). It is a template:
+`sh scripts/install.sh --service` fills it in, writes it to
+`~/.config/systemd/user/wissel.service` and starts it. By hand, from the
+checkout:
+
+```sh
+mkdir -p ~/.config/systemd/user
+sed -e "s|__WISSEL_DIR__|$PWD|g" \
+    -e "s|__BUN__|$(command -v bun)|g" \
+    -e "s|__PATH__|$PATH|g" \
+    ops/systemd/wissel.service > ~/.config/systemd/user/wissel.service
+systemctl --user daemon-reload
+systemctl --user enable --now wissel
+```
+
+Logs: `journalctl --user -u wissel -f`. To keep it running while you're
+logged out: `loginctl enable-linger "$USER"`. Remove it with
+`systemctl --user disable --now wissel` and delete the file.
+
+- `Restart=on-failure` and `RestartForceExitStatus=75`: a crash, or exit
+  75 from restart-when-idle, starts Wissel again; a clean stop doesn't.
+- `KillMode=process`: stopping the unit signals only the board, so the
+  coordinator's tmux server (`tmux -L wissel`) and its sessions survive a
+  restart.
+
+## The morning podcasts timer
+
 `wissel-morning-podcasts.timer` runs the "AI news podcast" and "World
 news podcast" pipelines at 06:00 Europe/Madrid (same as Amsterdam)
 every day, through `scripts/run-pipelines.ts` against the live server.
