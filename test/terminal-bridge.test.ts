@@ -6,7 +6,7 @@ import type { NewTranscriptEntry } from "../src/services/coordinator-transcript.
 import { bridgeClientPids, Tmux } from "../src/services/coordinator-tmux.ts";
 import { IdentityStore } from "../src/services/identity.ts";
 import { GrantStore } from "../src/services/permissions.ts";
-import { originAllowed, outputOf, screenBytes, sendKeysCommands, SIGN_IN_OFF, TerminalBridge, terminalRouteOf, terminalSockets, unescapeOutput, type TerminalSocketData } from "../src/services/terminal-bridge.ts";
+import { noTerminalReason, originAllowed, outputOf, screenBytes, sendKeysCommands, SIGN_IN_OFF, TerminalBridge, terminalRouteOf, terminalSockets, unescapeOutput, type TerminalSocketData } from "../src/services/terminal-bridge.ts";
 
 // docs/SDD-coordinator-tmux.md §4.7, §6 (Bridge), card 5: the browser
 // terminal's bridge over tmux control mode, and the websocket's access
@@ -69,6 +69,19 @@ describe("the control-mode protocol", () => {
   test("keys become send-keys -H with hex bytes, in chunks, so no browser text is parsed as a tmux command", () => {
     expect(sendKeysCommands("wissel-coord-ab12cd34", enc("ls; kill-server\r"))).toEqual(["send-keys -t =wissel-coord-ab12cd34: -H 6c 73 3b 20 6b 69 6c 6c 2d 73 65 72 76 65 72 0d"]);
     expect(sendKeysCommands("s", new Uint8Array(1200))).toHaveLength(3);
+  });
+
+  // 2026-12-07: a tmux workstream whose start failed (an untrusted
+  // workspace) said "doesn't run on the tmux host", which hid the cause.
+  test("with no tmux session, the refusal says why: not set to tmux, starting, its last error, still on stream, or not started", () => {
+    expect(noTerminalReason(undefined, undefined)).toBe("this workstream's coordinator doesn't run on the tmux host: set its session host to tmux in the coordinator window");
+    expect(noTerminalReason("stream", { state: "live", host: "stream" })).toContain("set its session host to tmux");
+    expect(noTerminalReason("tmux", { state: "starting" })).toBe("the coordinator session is still starting: try again in a moment");
+    const untrusted = "claude doesn't trust the coordinator workspace /home/me/.wissel/coordinator/w1 on the claude account";
+    expect(noTerminalReason("tmux", { state: "stopped", lastError: untrusted })).toBe(`the coordinator session isn't running: ${untrusted}`);
+    expect(noTerminalReason("tmux", { state: "live", host: "stream" })).toBe("the coordinator session still runs on the stream host: Restart it to move it to tmux");
+    expect(noTerminalReason("tmux", { state: "stopped" })).toBe("the coordinator session isn't running: Start it from the session header");
+    expect(noTerminalReason("tmux", undefined)).toBe("the coordinator session isn't running: Start it from the session header");
   });
 
   test("the screen clears, draws the captured lines with CRLF, and puts the cursor where the pane has it", () => {

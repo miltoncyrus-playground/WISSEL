@@ -261,6 +261,21 @@ const EXIT = enc("%exit");
 // ---------------------------------------------------------------------------
 // The websocket.
 
+const NOT_ON_TMUX = "this workstream's coordinator doesn't run on the tmux host";
+
+/** Why a workstream has no tmux session to attach to, in words the
+ *  Terminal tab shows. Before 2026-12-07 every case read "doesn't run on
+ *  the tmux host", even when it was set to tmux and its start had failed
+ *  (an untrusted workspace), which sent the owner looking in the wrong
+ *  place. */
+export function noTerminalReason(configuredHost: "stream" | "tmux" | undefined, row: { state: string; host?: string; lastError?: string } | undefined): string {
+  if (configuredHost !== "tmux") return `${NOT_ON_TMUX}: set its session host to tmux in the coordinator window`;
+  if (row?.state === "starting") return "the coordinator session is still starting: try again in a moment";
+  if (row?.lastError) return `the coordinator session isn't running: ${row.lastError}`;
+  if (row && row.host !== "tmux" && (row.state === "live" || row.state === "idle")) return "the coordinator session still runs on the stream host: Restart it to move it to tmux";
+  return "the coordinator session isn't running: Start it from the session header";
+}
+
 /** What the websocket needs of the session host. */
 export interface TerminalSessions {
   /** The workstream exists. */
@@ -268,6 +283,8 @@ export interface TerminalSessions {
   /** The tmux session a workstream's coordinator runs in, if it runs on
    *  the tmux host. */
   sessionName(workstreamId: string): string | undefined;
+  /** Why there is no tmux session to attach to (noTerminalReason). */
+  whyNoSession?(workstreamId: string): string;
   /** Appends a transcript entry. */
   record(workstreamId: string, entry: NewTranscriptEntry): void;
 }
@@ -401,7 +418,7 @@ export function terminalSockets(opts: TerminalSocketOptions): {
       return refuse(ws, 4403, "the terminal needs board.read on this workstream to watch, policy.edit to type");
     }
     const name = opts.sessions.sessionName(d.workstreamId);
-    if (!name) return refuse(ws, 4404, "this workstream's coordinator doesn't run on the tmux host");
+    if (!name) return refuse(ws, 4404, opts.sessions.whyNoSession?.(d.workstreamId) ?? NOT_ON_TMUX);
     const readOnly = !canType;
     const opened = await opts.bridge.open(
       name,
