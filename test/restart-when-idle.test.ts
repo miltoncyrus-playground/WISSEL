@@ -15,7 +15,7 @@ import type { AgentDef, Executor } from "../src/core/types.ts";
 // wait for running cards, exit 75 for the supervisor to start Wissel
 // again; refuse when nothing would.
 
-function restartWith(running: () => number, supervisor: "systemd" | "script" | null = "systemd") {
+function restartWith(running: () => number, supervisor: "systemd" | "script" | "launchd" | null = "systemd") {
   const exits: number[] = [];
   const lines: string[] = [];
   const r = new RestartWhenIdle({ runningCount: async () => running(), supervisor: supervisor ?? undefined, exit: (c) => void exits.push(c), log: (l) => void lines.push(l), pollMs: 60_000, now: () => new Date("2026-11-27T12:00:00Z") });
@@ -29,6 +29,32 @@ describe("detectSupervisor", () => {
     expect(detectSupervisor({ WISSEL_SUPERVISOR: "script", INVOCATION_ID: "abc" })).toBe("script");
     expect(detectSupervisor({})).toBeUndefined();
     expect(detectSupervisor({ INVOCATION_ID: " " })).toBeUndefined();
+  });
+
+  test("launchd from WISSEL_SUPERVISOR=launchd, which the plist sets; it wins over INVOCATION_ID", () => {
+    expect(detectSupervisor({ WISSEL_SUPERVISOR: "launchd" })).toBe("launchd");
+    expect(detectSupervisor({ WISSEL_SUPERVISOR: "launchd", INVOCATION_ID: "abc" })).toBe("launchd");
+    expect(detectSupervisor({ WISSEL_SUPERVISOR: "Launchd" })).toBeUndefined();
+  });
+
+  test("under launchd a request is accepted and exits 75 once idle", async () => {
+    const { r, exits, lines } = restartWith(() => 0, "launchd");
+    const out = await r.request();
+    expect(out.ok).toBe(true);
+    expect(exits).toEqual([RESTART_EXIT_CODE]);
+    expect(lines.some((l) => l.includes("launchd supervisor"))).toBe(true);
+    await r.cancel();
+  });
+
+  test("the launchd plist restarts on a non-zero exit, abandons the process group, and sets WISSEL_SUPERVISOR=launchd", () => {
+    const plist = readFileSync(join(import.meta.dir, "..", "ops", "launchd", "dev.wissel.board.plist"), "utf8");
+    const compact = plist.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, "");
+    expect(compact).toContain("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+    expect(compact).toContain("<key>AbandonProcessGroup</key><true/>");
+    expect(compact).toContain("<key>WISSEL_SUPERVISOR</key><string>launchd</string>");
+    expect(compact).toContain("<key>Label</key><string>dev.wissel.board</string>");
+    // XML forbids "--" inside a comment; plutil would reject the file.
+    for (const c of plist.match(/<!--([\s\S]*?)-->/g) ?? []) expect(c.slice(4, -3)).not.toContain("--");
   });
 });
 

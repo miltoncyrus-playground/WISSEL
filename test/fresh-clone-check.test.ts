@@ -89,11 +89,11 @@ test("package.json: setup installs three folders then builds both front ends; fr
   expect(scripts["fresh-clone:check"]).toBe("bun run scripts/fresh-clone-check.ts");
 });
 
-test("ci.yml: fresh-clone runs on ubuntu and macos, continue-on-error on macOS only, no cache", () => {
+test("ci.yml: fresh-clone runs on ubuntu and macos, both must pass (F5 removed macOS continue-on-error), no cache", () => {
   const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8");
   const job = ci.slice(ci.indexOf("  fresh-clone:"));
   expect(job).toContain("os: [ubuntu-latest, macos-latest]");
-  expect(job).toContain("continue-on-error: ${{ matrix.os == 'macos-latest' }}");
+  expect(job).not.toContain("continue-on-error");
   expect(job).toContain("no-cache: true");
   expect(job).toContain("run: bun run fresh-clone:check");
   expect(job).not.toContain("bun install");
