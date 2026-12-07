@@ -8,7 +8,7 @@ import { summarizeDenials } from "../core/permission-denials.ts";
 import { parseSubtaskPlan } from "./parse-subtask-plan.ts";
 import { decisionKindOf, parseDecision, type DecisionOutput } from "../services/decisions.ts";
 import { parsePipelineHandoff } from "./parse-pipeline-handoff.ts";
-import { parseSessionLimitReset } from "./parse-session-limit-reset.ts";
+import { isUsageLimitText, parseSessionLimitReset } from "./parse-session-limit-reset.ts";
 import { buildMcpConfigJson, mcpAllowedToolNames, mcpServerEnvOverrides, resolveMcpGrants, splitGrantsByTrust } from "./mcp-config.ts";
 import { parseMcpCalls } from "./parse-mcp-calls.ts";
 import { resolveScratchWorkspace } from "../services/scratch-workspace.ts";
@@ -604,34 +604,45 @@ export async function runClaude(opts: RunClaudeOptions): Promise<TaskResult> {
     parseError = e as Error;
   }
 
+  // A usage limit with a parseable, sane reset time isn't a real failure:
+  // it's a clock. Surfacing it as `retryAfter` instead of a plain fail()
+  // lets finishResult reschedule the task (Board.scheduleRetry) instead
+  // of stranding it on `failed` for a human to notice and manually
+  // re-run (docs/SDD-pipeline-automation.md §3.2). It comes as a 429
+  // with a non-zero exit, or (2026-12-05, "You've hit your 5-hour limit
+  // · resets 1pm (UTC) · out of usage credits") as an is_error result
+  // with exit 0: that one failed a conflict integrator card, which the
+  // board took as giving up on the conflict.
+  const limitRetry = (): TaskResult | undefined => {
+    if (!parsed) return undefined;
+    const limited = (exitCode !== 0 && parsed.api_error_status === 429) || (parsed.is_error === true && isUsageLimitText(parsed.result ?? ""));
+    if (!limited) return undefined;
+    const resetAt = parseSessionLimitReset(parsed.result ?? "");
+    const delayMs = resetAt ? resetAt.getTime() - Date.now() : undefined;
+    if (!resetAt || delayMs === undefined || delayMs <= 0 || delayMs > MAX_RETRY_DELAY_MS) return undefined;
+    return {
+      taskId: task.id,
+      agentId: agent.id,
+      ok: false,
+      summary: `claude session limit hit — retrying after ${resetAt.toISOString()}`,
+      actualCost: parsed.total_cost_usd,
+      retryAfter: resetAt.toISOString(),
+      ...runFacts(parsed, resumeId, remoteSessionUrl, sandbox),
+      ...(mcpCalls ? { mcpCalls } : {}),
+    };
+  };
+
   if (exitCode !== 0) {
-    // A 429 with a parseable, sane reset time isn't a real failure —
-    // it's a clock. Surfacing it as `retryAfter` instead of a plain
-    // fail() lets finishResult reschedule the task (Board.scheduleRetry)
-    // instead of stranding it on `failed` for a human to notice and
-    // manually re-run — see docs/SDD-pipeline-automation.md §3.2.
-    if (parsed?.api_error_status === 429) {
-      const resetAt = parseSessionLimitReset(parsed.result ?? "");
-      const delayMs = resetAt ? resetAt.getTime() - Date.now() : undefined;
-      if (resetAt && delayMs !== undefined && delayMs > 0 && delayMs <= MAX_RETRY_DELAY_MS) {
-        return {
-          taskId: task.id,
-          agentId: agent.id,
-          ok: false,
-          summary: `claude session limit hit — retrying after ${resetAt.toISOString()}`,
-          actualCost: parsed.total_cost_usd,
-          retryAfter: resetAt.toISOString(),
-          ...runFacts(parsed, resumeId, remoteSessionUrl, sandbox),
-          ...(mcpCalls ? { mcpCalls } : {}),
-        };
-      }
-    }
+    const retry = limitRetry();
+    if (retry) return retry;
     return { ...fail(task, agent, `claude exited ${exitCode}: ${failureText(parsed?.result, stderr, parsed ? "" : stdout)}`, parsed?.total_cost_usd, mcpCalls), ...runFacts(parsed, resumeId, remoteSessionUrl, sandbox) };
   }
 
   if (!parsed) {
     return fail(task, agent, `could not parse claude output: ${parseError!.message}`, undefined, mcpCalls);
   }
+  const retry = limitRetry();
+  if (retry) return retry;
 
   const denials = parsed.permission_denials ?? [];
   const deniedKeys = summarizeDenials(denials);

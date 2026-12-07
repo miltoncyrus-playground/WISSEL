@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseSessionLimitReset } from "../src/executors/parse-session-limit-reset.ts";
+import { isUsageLimitText, parseSessionLimitReset } from "../src/executors/parse-session-limit-reset.ts";
 
 // Real fixture string, captured live from a claude-cli 429 hit during
 // this project's own review-handoff pipeline run (subtask C's first
@@ -49,4 +49,13 @@ test("returns null for malformed or missing reset text, never a guessed time", (
 
 test("an unrelated error message never accidentally matches", () => {
   expect(parseSessionLimitReset("claude exited 1: some other API error entirely")).toBeNull();
+});
+
+test("isUsageLimitText: the usage-limit refusals, with a reset time, and nothing else", () => {
+  expect(isUsageLimitText(REAL_FIXTURE)).toBe(true);
+  expect(isUsageLimitText("You've hit your 5-hour limit · resets 1pm (UTC) · out of usage credits")).toBe(true);
+  expect(isUsageLimitText("You've hit your weekly limit · resets 9am (UTC)")).toBe(true);
+  expect(isUsageLimitText("You've hit your session limit")).toBe(false); // no reset time to wait for
+  expect(isUsageLimitText("Fixed the rate limit; it resets 3pm (UTC) daily per the spec.")).toBe(false);
+  expect(isUsageLimitText("")).toBe(false);
 });

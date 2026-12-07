@@ -8,7 +8,7 @@ import { Registry } from "../src/core/registry.ts";
 import type { CommandRunner } from "../src/executors/claude-cli.ts";
 import { SqliteBoard } from "../src/services/board.ts";
 import { decisionBrief, parseDecision } from "../src/services/decisions.ts";
-import { integratorGaveUp, MERGE_FORWARD_LABEL, mergeForward } from "../src/services/merge-forward.ts";
+import { GAVE_UP_LABEL_PREFIX, gaveUpKey, gaveUpReported, integratorGaveUp, MERGE_FORWARD_LABEL, mergeForward } from "../src/services/merge-forward.ts";
 import type { TaskCard } from "../src/core/types.ts";
 
 // docs/SDD-coordinator.md §4.4: the resolve-conflict and
@@ -65,6 +65,39 @@ describe("merge-forward when the conflict integrator gives up", () => {
     expect(calls).toEqual([`${card.id}:the conflict integrator card ${integrator.id.slice(0, 8)} failed`]);
     expect((await board.get(mf.id))!.status).toBe("failed");
     expect((await board.getResult(mf.id))!.summary).toContain("A resolve-conflict decision decides what happens next");
+  });
+
+  // 2026-12-05: every PR watch tick made a new merge-forward card and a
+  // new decision for the same give-up (590 decisions for one conflict).
+  test("a give-up is reported once: later looks start no card, no merge and no decision, until a new integrator card", async () => {
+    const board = new SqliteBoard();
+    const registry = await Registry.load();
+    const card = await board.create({ title: "Add retries", body: "b", labels: [], repo: "/tmp/repo", dependsOn: [] });
+    const mf = await board.create({ title: `Merge forward: ${card.title}`, body: "b", labels: [MERGE_FORWARD_LABEL], repo: "/tmp/repo", dependsOn: [], parentTaskId: card.id, routedTo: "wissel-merge-forward" });
+    await board.move(mf.id, "review");
+    const integrator = await board.create({ title: `Resolve merge conflict: ${card.id}`, body: "b", labels: ["conflict"], repo: "/tmp/repo", dependsOn: [] });
+    await board.move(integrator.id, "failed");
+
+    const keys: string[] = [];
+    // noRunner throws: a later look must not even try the merge.
+    const deps = { board, registry, merge: { runner: noRunner }, log: () => {}, onGaveUp: async (_c: TaskCard, _r: string, _d: string, key: string) => void keys.push(key) };
+    expect(await mergeForward(deps, card)).toBe("gave-up");
+    const key = await gaveUpKey(board, card);
+    expect(keys).toEqual([key]);
+    expect((await board.get(mf.id))!.labels).toContain(`${GAVE_UP_LABEL_PREFIX}${key}`);
+    expect(await gaveUpReported(board, card, key)).toBe(true);
+
+    for (let i = 0; i < 5; i++) expect(await mergeForward(deps, card)).toBe("gave-up");
+    expect(keys).toHaveLength(1);
+    expect((await board.list()).filter((t) => t.labels.includes(MERGE_FORWARD_LABEL))).toHaveLength(1);
+
+    // A new integrator card is a new conflict attempt: it is looked at again.
+    const second = await board.create({ title: `Resolve merge conflict: ${card.id}`, body: "b", labels: ["conflict"], repo: "/tmp/repo", dependsOn: [] });
+    await board.move(second.id, "failed");
+    expect(await gaveUpKey(board, card)).not.toBe(key);
+    expect(await gaveUpReported(board, card, await gaveUpKey(board, card))).toBe(false);
+    await mergeForward(deps, card);
+    expect((await board.list()).filter((t) => t.labels.includes(MERGE_FORWARD_LABEL))).toHaveLength(2);
   });
 });
 

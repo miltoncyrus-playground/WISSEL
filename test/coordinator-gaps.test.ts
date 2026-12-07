@@ -67,6 +67,18 @@ describe("through the server", () => {
     expect(result.decision).toEqual({ kind: "decide-default", text: "Use UTC", alternative: "Local time", lean: "Logs compare across hosts" });
   });
 
+  // So a later give-up on the same card sees the question is still open
+  // (src/services/conflict-decisions.ts, after 2026-12-05's loop).
+  test("a resolve-conflict ask lists its subject card in blocks", async () => {
+    const { call, ws, projectId, board } = await setup("decide", []);
+    const subject = await board.create({ title: "F5: macOS", body: "b", labels: [], dependsOn: [] });
+    const card = (await call("POST", `/workstreams/${ws}/decisions/start`, { kind: "resolve-conflict", projectId, context: "Conflict in server.ts", subjectId: subject.id })).body as unknown as TaskCard;
+    await call("POST", `/tasks/${card.id}/result`, { agentId: "decider", ok: true, summary: "decided", decision: { kind: "resolve-conflict", verdict: "card", resolution: "Take main's side." } });
+    const asks = (await call("GET", "/owner-tasks?status=open")).body as unknown as Array<{ title: string; blocks: string[] }>;
+    const ask = asks.find((t) => t.title.includes("(resolve-conflict)"))!;
+    expect(ask.blocks).toEqual([subject.id]);
+  });
+
   test("changing what a project may do takes a confirm step; a rename doesn't", async () => {
     const { call, ws, projectId } = await setup("decide", ["plan-batch"]);
     const projects = [{ projectId, role: "decide", decider: "Dana", decideAlone: ["plan-batch", "triage-red"], mustAsk: [], never: [] }];
