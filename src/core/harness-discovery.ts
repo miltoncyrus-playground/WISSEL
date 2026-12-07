@@ -55,7 +55,20 @@ export async function discoverHarnesses(opts: DiscoverHarnessesOptions = {}): Pr
   }
 
   const probed = await Promise.all(candidateNames.map((name) => probe(runner, home, name)));
-  return probed.filter((h): h is Harness => h !== undefined);
+  const found = probed.filter((h): h is Harness => h !== undefined);
+  // macOS keeps the claude.ai sign-in in the Keychain under a name that
+  // changes once CLAUDE_CONFIG_DIR is set, even to the default ~/.claude:
+  // plain `claude auth status` says loggedIn true, the same with
+  // CLAUDE_CONFIG_DIR=~/.claude says false (seen 2026-12-07 on the
+  // owner's Mac). So when ~/.claude is there but reads as signed out by
+  // its path, ask plain `claude` too; signed in, it is the `claude`
+  // account, run with no CLAUDE_CONFIG_DIR. On Linux the path probe
+  // already found it, and this never runs.
+  if (candidateNames.includes(".claude") && !found.some((h) => h.id === "claude")) {
+    const ambient = await checkClaudeCliAuth(runner, home);
+    if (ambient.authenticated) found.unshift({ id: "claude", tool: "claude-cli", label: ambient.email ? `Claude — ${ambient.email}` : "claude", enabled: true });
+  }
+  return found;
 }
 
 const API_KEY_VAR = /^ANTHROPIC_API_KEY(_(.+))?$/;
