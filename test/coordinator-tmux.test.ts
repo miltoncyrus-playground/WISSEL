@@ -50,6 +50,7 @@ interface LogEntry {
   WISSEL_TOKEN?: string | null;
   WISSEL_WORKSTREAM_ID?: string | null;
   ANTHROPIC_API_KEY?: string | null;
+  ENABLE_TOOL_SEARCH?: string | null;
 }
 
 /** A settings file whose hooks append claude's hook input to `file`, one
@@ -151,7 +152,7 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     ]);
     // The token came in with -e, never on the command line.
     expect(spawn!.argv!.join(" ")).not.toContain("wct_secret");
-    expect(w.log().find((e) => e.event === "env")).toMatchObject({ WISSEL_TOKEN: "wct_secret", WISSEL_WORKSTREAM_ID: w.ws.id, ANTHROPIC_API_KEY: "" });
+    expect(w.log().find((e) => e.event === "env")).toMatchObject({ WISSEL_TOKEN: "wct_secret", WISSEL_WORKSTREAM_ID: w.ws.id, ANTHROPIC_API_KEY: "", ENABLE_TOOL_SEARCH: "false" });
 
     const briefing = readFileSync(join(w.folder, BRIEFING_FILE), "utf8");
     expect(briefing.startsWith("STANDING INSTRUCTIONS")).toBe(true);

@@ -123,6 +123,12 @@ export const MCP_SERVER_PATH = join(import.meta.dir, "..", "mcp", "wissel-coordi
  *  host's nudge names (docs/SDD-coordinator-tmux.md §4.6), is named as
  *  well, so nothing about it is left to the wildcard. */
 export const COORDINATOR_ALLOWED_TOOLS = "mcp__wissel__*,mcp__wissel__wissel_inbox";
+/** Env both session hosts start claude with. Claude Code defers MCP
+ *  tools behind its tool search by default, so the session saw the
+ *  Wissel tools as "deferred" and had to look each up before use
+ *  (2026-12-07). --strict-mcp-config leaves it only these few tools, so
+ *  nothing is gained by deferring them: load them up front. */
+export const COORDINATOR_SESSION_ENV: Readonly<Record<string, string>> = { ENABLE_TOOL_SEARCH: "false" };
 export const MCP_CONFIG_FILE = "wissel-mcp.json";
 /** The tool whose calls the host records as notes. */
 export const NOTE_TOOL = "mcp__wissel__note";
@@ -1027,7 +1033,7 @@ export class CoordinatorSessionHost {
     // Card runs force these two empty too (runClaude): an ambient API key
     // would override the harness's own sign-in. WISSEL_TOKEN is set even
     // without credentials, so no token from the server's own env leaks in.
-    const env = { ...(harness.env ?? {}), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: workstreamId, ...(this.deps.extraEnv ?? {}) };
+    const env = { ...(harness.env ?? {}), ...COORDINATOR_SESSION_ENV, ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", WISSEL_TOKEN: "", WISSEL_API_URL: "", ...(creds?.ok ? creds.env : {}), WISSEL_WORKSTREAM_ID: workstreamId, ...(this.deps.extraEnv ?? {}) };
 
     const live: Live = { proc: undefined as unknown as SessionProcess, busy: false, stderrTail: "", errorText: "", transcriber: new StreamTranscriber(), costSeen: 0, contextWindow: contextWindowFor(harness.model), ...(creds?.ok ? { revoke: creds.revoke } : {}) };
     let proc: SessionProcess;
