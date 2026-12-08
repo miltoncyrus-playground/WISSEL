@@ -13,8 +13,27 @@
 //
 // The pane reads and writes through the workstream's own /workstreams/:id
 // routes; only open and stop go through /projects/:id/coordinator.
-import { useCallback, useEffect, useState } from "react";
+//
+// Actions join the chat (§4.4): a planned card with Start and Hold, an
+// owner task with Done and Dismiss (a question with its own choices), and
+// a card that needs the owner with Open, plus Close or Run where the board
+// offers them. Each sits at the time it happened; once done it shows its
+// outcome instead of buttons. The buttons call the existing routes.
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  chatActionKey,
+  chatActionOutcome,
+  chatActions,
+  chatItems,
+  fetchChatActionData,
+  paneChat,
+  readSeen,
+  withSeen,
+  writeSeen,
+  type CardInfo,
+  type ChatAction,
+  type ChatActionVerb,
+  type OwnerTaskInfo,
   DEFAULT_DAILY_SPEND_USD,
   fetchSession,
   fetchWindow,
@@ -44,8 +63,9 @@ import {
   type WindowData,
   type WriteResult,
 } from "../coordinator";
+import { routeHash } from "../routes";
 import { useProjects } from "../useProjects";
-import { ConfirmDialog, DecisionsList, DutySettings, JudgmentBar, LogPanel, RoleSettings, SessionChat, ShadowSetting, TerminalTab, useCoordinatorSession } from "./CoordinatorScreen";
+import { ChatLine, ConfirmDialog, DecisionsList, DutySettings, JudgmentBar, LogPanel, RoleSettings, ShadowSetting, TerminalTab, useCoordinatorSession } from "./CoordinatorScreen";
 
 /** What ⋯ shows: its list, or one of the parts behind it. */
 export type PaneSection = "terminal" | "decisions" | "log" | "settings";
@@ -67,6 +87,81 @@ export interface PaneActions {
   onShadow: (on: boolean) => void;
   onMode: (mode: CoordinatorMode) => void;
   onHost: (host: SessionHost) => void;
+  /** A chat item's button (§4.4); `choice` for a question's choice. */
+  onAction: (action: ChatAction, verb: ChatActionVerb, choice?: string) => void;
+}
+
+/** One chat action: what it is, then its buttons, or its outcome once done. */
+export function ActionLine({ action: a, onAction }: { action: ChatAction; onAction: PaneActions["onAction"] }) {
+  const time = a.at ? <time dateTime={a.at}>{a.at.slice(11, 16)}</time> : null;
+  const button = (verb: ChatActionVerb, label: string, choice?: string) => (
+    <button key={label} type="button" onClick={() => onAction(a, verb, choice)}>
+      {label}
+    </button>
+  );
+  const outcome = a.outcome ? <span className="pc-outcome">{a.outcome}</span> : null;
+  let text: ReactNode;
+  let buttons: ReactNode[] = [];
+  switch (a.kind) {
+    case "planned":
+      text = (
+        <>
+          <span className="pc-action-text">Planned {a.key ? `${a.key}: ` : ""}{a.title}</span>
+          {!a.outcome && a.startsAt ? <span className="pc-action-when"> · starts at {a.startsAt.slice(11, 16)}</span> : null}
+        </>
+      );
+      // A held card can still be started; Start overrides the hold.
+      buttons = !a.outcome ? [button("start", "Start"), button("hold", "Hold")] : a.outcome === "Held" ? [button("start", "Start")] : [];
+      break;
+    case "owner-task":
+      text = (
+        <>
+          <strong className="pc-action-text">{a.title}</strong>
+          {a.firstLine ? <span className="pc-action-line">{a.firstLine}</span> : null}
+        </>
+      );
+      buttons = a.outcome ? [] : a.choices ? a.choices.map((c) => button("choose", c, c)) : [button("done", "Done"), button("dismiss", "Dismiss")];
+      break;
+    case "needs-owner":
+      text = (
+        <>
+          <span className="pc-action-text">{a.key ? `${a.key}: ` : ""}{a.title} needs you</span>
+          {a.line ? <span className="pc-action-line">{a.line}</span> : null}
+        </>
+      );
+      buttons = a.outcome
+        ? []
+        : [
+            <a key="open" className="pc-action-open" href={routeHash({ screen: "board", taskId: a.id })}>
+              Open
+            </a>,
+            ...(a.close ? [button("close", "Close")] : []),
+            ...(a.run ? [button("run", "Run")] : []),
+          ];
+      break;
+  }
+  return (
+    <li className={`pc-action pc-action-${a.kind}${a.outcome ? " pc-action-done" : ""}`} data-user-content="">
+      {time} {text}
+      {outcome}
+      {buttons.length > 0 ? (
+        <span className="pc-action-buttons" role="group" aria-label="Actions">
+          {buttons}
+        </span>
+      ) : null}
+    </li>
+  );
+}
+
+/** The pane's chat: the transcript and the chat actions, in time order. */
+function PaneChat({ session, actions, onAction }: { session: SessionData; actions: ChatAction[]; onAction: PaneActions["onAction"] }) {
+  const rows = paneChat(chatItems(session.entries), actions);
+  return (
+    <ol className="ws-chat" aria-label="Conversation">
+      {rows.length === 0 ? <li className="empty">Nothing yet. The session's replies stream in here.</li> : null}
+      {rows.map((r) => (r.kind === "chat" ? <ChatLine key={`c${r.item.seq}`} item={r.item} /> : <ActionLine key={chatActionKey(r.action)} action={r.action} onAction={onAction} />))}
+    </ol>
+  );
 }
 
 /** The UTC day, as the session row's capDay has it. */
@@ -198,6 +293,7 @@ export function ProjectCoordinatorPane({
   trustSetup,
   notice,
   today = utcToday(),
+  chat = [],
 }: {
   projectName: string;
   data: WindowData;
@@ -210,6 +306,8 @@ export function ProjectCoordinatorPane({
   trustSetup?: TrustSetup;
   notice?: string;
   today?: string;
+  /** The chat actions (§4.4), joined to the transcript by time. */
+  chat?: ChatAction[];
 }) {
   const { ws } = data;
   const [draft, setDraft] = useState("");
@@ -244,7 +342,7 @@ export function ProjectCoordinatorPane({
         </p>
       ) : null}
       <div className="pc-chat">
-        <SessionChat session={session ?? { row: NO_ROW(ws.id), entries: [] }} />
+        <PaneChat session={session ?? { row: NO_ROW(ws.id), entries: [] }} actions={chat} onAction={actions.onAction} />
       </div>
       <form
         className="pc-input"
@@ -344,10 +442,44 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
     void open();
   }, [open]);
 
+  const [extra, setExtra] = useState<{ ownerTasks: OwnerTaskInfo[]; cards: CardInfo[] }>({ ownerTasks: [], cards: [] });
+  const [outcomes, setOutcomes] = useState<Record<string, string>>({});
+  const [kept, setKept] = useState<ChatAction[]>([]);
   const load = useCallback(() => {
-    if (workstreamId) fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
+    if (!workstreamId) return;
+    fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
+    fetchChatActionData().then(setExtra, () => undefined);
   }, [workstreamId]);
   useEffect(load, [load]);
+  // What the coordinator does shows in the transcript first (a planned
+  // card, a question), so a new entry reads the chat actions again.
+  const entryCount = session?.entries.length ?? 0;
+  useEffect(() => {
+    if (workstreamId && entryCount > 0) fetchChatActionData().then(setExtra, () => undefined);
+  }, [workstreamId, entryCount]);
+
+  // Cards carry no time of their own: each sits where this browser first
+  // saw it (§4.4).
+  const [seenState, setSeenState] = useState<{ workstreamId?: string; seen: Record<string, string> }>({ seen: {} });
+  useEffect(() => {
+    if (workstreamId) setSeenState({ workstreamId, seen: readSeen(workstreamId) });
+  }, [workstreamId]);
+  const seenLoaded = workstreamId !== undefined && seenState.workstreamId === workstreamId;
+  const seen = seenState.seen;
+  const now = new Date().toISOString();
+  const since = session?.entries[0]?.at;
+  const chat = data ? chatActions({ ws: data.ws, plans: data.plans, ownerTasks: extra.ownerTasks, cards: extra.cards, ...(since ? { since } : {}), outcomes, kept, seen, now }) : [];
+  const chatKeys = chat.map(chatActionKey).join(" ");
+  // chatKeys stands for chat: only a new item changes what is seen. It
+  // waits for the stored times, so a reload doesn't move old items.
+  useEffect(() => {
+    if (!workstreamId || !seenLoaded) return;
+    const next = withSeen(seen, chat, new Date().toISOString());
+    if (next) {
+      setSeenState({ workstreamId, seen: next });
+      writeSeen(workstreamId, next);
+    }
+  }, [workstreamId, seenLoaded, chatKeys, seen]);
 
   const write = async (first: () => Promise<WriteResult>, confirmed?: () => Promise<WriteResult>) => {
     setError(undefined);
@@ -363,21 +495,55 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
   const projectName = projects.find((p) => p.id === projectId)?.name ?? data.ws.name;
   const ws = data.ws;
 
+  // When the session is up the message is a turn; otherwise it waits in
+  // the inbox and goes to the session once it is (§4.3).
+  const send = async (text: string) => {
+    setError(undefined);
+    setNotice(undefined);
+    if (sessionUp(session?.row)) {
+      const r = await sendSessionMessage(workstreamId, text);
+      if (r.kind !== "error") return true;
+    }
+    const q = await post("/inbox", { text, workstreamId });
+    if (q.kind === "error") {
+      setError(q.message);
+      return false;
+    }
+    setNotice("Queued: it goes to the coordinator once the session is up.");
+    return true;
+  };
+
+  /** The existing route each chat button calls (§4.4). */
+  const actionRoute = (a: ChatAction, verb: ChatActionVerb): string | undefined => {
+    const id = encodeURIComponent(a.id);
+    if (verb === "start") return `/tasks/${id}/run`;
+    if (verb === "hold") return `/tasks/${id}/hold`;
+    if (verb === "done" || verb === "choose") return `/owner-tasks/${id}/done`;
+    if (verb === "dismiss") return `/owner-tasks/${id}/dismiss`;
+    if (a.kind === "needs-owner") return verb === "close" ? a.close : a.run;
+    return undefined;
+  };
+
   const actions: PaneActions = {
     onMenu: setMenu,
-    // When the session is up the message is a turn; otherwise it waits in
-    // the inbox and goes to the session once it is (§4.3).
-    onSend: (text) =>
+    onSend: (text) => void send(text),
+    // A question's choice goes to the coordinator as your answer, then
+    // closes the question.
+    onAction: (a, verb, choice) =>
       void (async () => {
         setError(undefined);
-        setNotice(undefined);
-        if (sessionUp(session?.row)) {
-          const r = await sendSessionMessage(workstreamId, text);
-          if (r.kind !== "error") return;
+        const path = actionRoute(a, verb);
+        if (!path) return;
+        if (verb === "choose" && !(await send(`Answer to "${a.title}": ${choice ?? ""}`))) return;
+        const r = await post(path);
+        if (r.kind === "error") {
+          setError(r.message);
+        } else {
+          const outcome = chatActionOutcome(verb, choice);
+          setOutcomes((o) => ({ ...o, [chatActionKey(a)]: outcome }));
+          setKept((k) => [...k.filter((x) => chatActionKey(x) !== chatActionKey(a)), { ...a, outcome }]);
         }
-        const q = await post("/inbox", { text, workstreamId });
-        if (q.kind === "error") setError(q.message);
-        else setNotice("Queued: it goes to the coordinator once the session is up.");
+        load();
       })(),
     onTryAgain: () => void open(),
     onStop: () =>
@@ -420,7 +586,7 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
 
   return (
     <>
-      <ProjectCoordinatorPane projectName={projectName} data={data} session={session} menu={menu} actions={actions} startError={startError} trustSetup={trustSetup} notice={notice} />
+      <ProjectCoordinatorPane projectName={projectName} data={data} session={session} menu={menu} actions={actions} startError={startError} trustSetup={trustSetup} notice={notice} chat={chat} />
       {error ? (
         <p role="alert" className="ws-error">
           {error}

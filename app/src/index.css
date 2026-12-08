@@ -826,6 +826,12 @@ a.result-text:hover { text-decoration: underline; }
 .pc-trust-hint { color: var(--muted, #666); font-size: 0.9em; }
 .pc-trust-actions { display: flex; gap: 8px; }
 .pc-chat { overflow-y: auto; min-height: 0; }
+.pc-action { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; border-left: 3px solid var(--accent, #3b6ef5); padding: 4px 8px; }
+.pc-action-done { border-left-color: var(--rule, #ccc); }
+.pc-action-line { flex-basis: 100%; color: var(--muted, #666); font-size: 0.9em; }
+.pc-action-when { color: var(--muted, #666); font-size: 0.9em; }
+.pc-action-buttons { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.pc-outcome { margin-left: auto; color: var(--muted, #666); font-size: 0.9em; font-style: italic; }
 .pc-input { display: flex; gap: 8px; border-top: 1px solid var(--rule, #ddd); padding-top: 8px; }
 .pc-input input { flex: 1 1 auto; min-width: 0; }
 .pc-notice { margin: 0; color: var(--muted, #666); font-size: 0.9em; }

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
-import { paneProblem, paneStatus, splitList, trustSetupOf, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
-import { ProjectCoordinatorPane, type PaneActions, type PaneMenu } from "../src/screens/ProjectCoordinatorPane";
+import { chatActionOutcome, chatActions, paneProblem, readSeen, withSeen, writeSeen, paneStatus, splitList, trustSetupOf, type CardInfo, type ChatAction, type OwnerTaskInfo, type PlannedInfo, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
+import { ActionLine, ProjectCoordinatorPane, type PaneActions, type PaneMenu } from "../src/screens/ProjectCoordinatorPane";
 
 // docs/SDD-project-coordinator.md §4.3, §4.5, §6 (card P3): the pane is
 // the title line, the chat and the input; ⋯ holds the rest.
@@ -26,7 +26,7 @@ const data: WindowData = {
   gateLog: [{ id: "g1", action: { kind: "card.start" }, verdict: "allowed", rule: "decideAlone: docs", mode: "live", at }],
   shadow: false,
 };
-const noop: PaneActions = { onMenu: () => {}, onSend: () => {}, onTryAgain: () => {}, onStop: () => {}, onRestart: () => {}, onFlip: () => {}, onRole: () => {}, onLists: () => {}, onCap: () => {}, onDuty: () => {}, onShadow: () => {}, onMode: () => {}, onHost: () => {} };
+const noop: PaneActions = { onMenu: () => {}, onSend: () => {}, onTryAgain: () => {}, onStop: () => {}, onRestart: () => {}, onFlip: () => {}, onRole: () => {}, onLists: () => {}, onCap: () => {}, onDuty: () => {}, onShadow: () => {}, onMode: () => {}, onHost: () => {}, onAction: () => {} };
 const render = (o: { menu?: PaneMenu; session?: SessionData; startError?: string; d?: WindowData } = {}) =>
   renderToStaticMarkup(<ProjectCoordinatorPane projectName="WISSEL" data={o.d ?? data} session={"session" in o ? o.session : session} menu={o.menu} actions={noop} startError={o.startError} today={today} />);
 
@@ -188,6 +188,115 @@ describe("first-run trust (§4.6)", () => {
 
   test("a trusted folder: no card", () => {
     expect(render()).not.toContain("pc-trust");
+  });
+});
+
+// §4.4, §6 (card P4): actions in the chat.
+describe("actions in the chat", () => {
+  const ws = data.ws;
+  const later = `${today}T09:20:00Z`;
+  const question: OwnerTaskInfo = {
+    id: "q1",
+    title: "Ship the docs first?",
+    why: "The coordinator of WISSEL asks: Ship the docs first?\n\nIt leans to: docs first",
+    steps: ["Option 1: Docs first", "Option 2: Code first"],
+    status: "open",
+    createdAt: later,
+  };
+  const cards: CardInfo[] = [
+    { id: "c5", key: "F5", title: "Integration", status: "review", workstreamId: "ws1", needsYou: { kind: "report", line: "Report ready", action: { label: "Close", href: "/tasks/c5/close", method: "POST" } } },
+    { id: "c6", key: "F6", title: "Flaky", status: "failed", workstreamId: "ws1", needsYou: { kind: "failed", line: "It failed", action: { label: "Retry", href: "/tasks/c6/run", method: "POST" } } },
+    { id: "c7", title: "Other workstream", status: "failed", workstreamId: "ws2", needsYou: { kind: "failed", line: "x", action: { label: "Retry", href: "/tasks/c7/run", method: "POST" } } },
+    { id: "c8", title: "Owner task card", status: "review", workstreamId: "ws1", needsYou: { kind: "owner-task", line: "Only you", action: { label: "Done", href: "/owner-tasks/o1/done", method: "POST" } } },
+  ];
+  const owner: OwnerTaskInfo = { id: "o1", title: "Rotate the key", why: "It expires today.\nSteps follow.", steps: ["Rotate it"], status: "open", createdAt: later };
+  const plans: PlannedInfo[] = [{ id: "k1", key: "F8", title: "README rewrite", held: false }];
+  const seenAt = `${today}T09:16:00Z`;
+  const items = (o: Partial<Parameters<typeof chatActions>[0]> = {}) => chatActions({ ws, plans, ownerTasks: [owner, question], cards, now: seenAt, ...o });
+  const renderChat = (chat: ChatAction[], onAction: PaneActions["onAction"] = () => {}) =>
+    renderToStaticMarkup(<ProjectCoordinatorPane projectName="WISSEL" data={data} session={session} actions={{ ...noop, onAction }} today={today} chat={chat} />);
+
+  test("a planned card renders with Start and Hold", () => {
+    const html = renderChat(items({ ownerTasks: [], cards: [] }));
+    expect(html).toContain("Planned F8: README rewrite");
+    expect(html).toMatch(/pc-action-planned[^]*>Start<\/button>[^]*>Hold<\/button>/);
+  });
+
+  test("an owner task renders its title and first line with Done and Dismiss", () => {
+    const html = renderChat(items({ plans: [], cards: [], ownerTasks: [owner] }));
+    expect(html).toContain("Rotate the key");
+    expect(html).toContain("It expires today.");
+    expect(html).not.toContain("Steps follow.");
+    expect(html).toMatch(/pc-action-owner-task[^]*>Done<\/button>[^]*>Dismiss<\/button>/);
+  });
+
+  test("a gate question renders its own choices", () => {
+    const [q] = items({ plans: [], cards: [], ownerTasks: [question] });
+    expect(q).toMatchObject({ kind: "owner-task", choices: ["Docs first", "Code first"], firstLine: "It leans to: docs first" });
+    const html = renderChat([q!]);
+    expect(html).toContain(">Docs first</button>");
+    expect(html).toContain(">Code first</button>");
+    expect(html).not.toContain(">Done</button>");
+    // Another workstream's question isn't this chat's.
+    expect(chatActions({ ws: { ...ws, name: "Other" }, plans: [], ownerTasks: [question], cards: [] })).toEqual([]);
+  });
+
+  test("a card that needs the owner renders Open, plus Close or Run where the board offers them", () => {
+    const got = items({ plans: [], ownerTasks: [] });
+    expect(got.map((a) => a.id)).toEqual(["c5", "c6"]);
+    const html = renderChat(got);
+    expect(html).toContain("F5: Integration needs you");
+    expect(html).toContain('href="#/board/c5"');
+    expect(html).toContain(">Close</button>");
+    expect(html).toContain(">Run</button>");
+    expect(html.match(/>Close<\/button>/g)).toHaveLength(1);
+    expect(html.match(/>Run<\/button>/g)).toHaveLength(1);
+  });
+
+  test("a done item renders its outcome instead of buttons", () => {
+    const started = items({ ownerTasks: [], cards: [], outcomes: { "planned:k1": chatActionOutcome("start") } });
+    const html = renderChat(started);
+    expect(html).toContain("Started by you");
+    expect(html).not.toContain(">Start</button>");
+    expect(html).not.toContain(">Hold</button>");
+    // A closed owner task since the chat began shows Done; a held plan shows Held.
+    const closed = items({ plans: [{ ...plans[0]!, held: true }], cards: [], ownerTasks: [{ ...owner, status: "done", closedAt: later }], since: at });
+    const h2 = renderChat(closed);
+    expect(h2).toContain('class="pc-outcome">Held<');
+    expect(h2).toContain('class="pc-outcome">Done<');
+    expect(h2).not.toContain(">Dismiss</button>");
+    // A started plan the server no longer lists stays, kept with its outcome.
+    expect(items({ plans: [], ownerTasks: [], cards: [], kept: [{ ...started[0]! }] })).toEqual(started);
+  });
+
+  test("items join the transcript at the time they happen", () => {
+    const html = renderChat(items({ ownerTasks: [owner], cards: [] }));
+    const order = ["Plan the README rewrite as one card", "pc-action-planned", "Rotate the key"].map((s) => html.indexOf(s));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  test("a card sits where it was first seen, kept across reloads", () => {
+    const store = new Map<string, string>();
+    const fake = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
+    const first = items({ ownerTasks: [], cards: [], seen: readSeen("ws1", fake) });
+    const seen = withSeen({}, first, seenAt)!;
+    expect(seen).toEqual({ "planned:k1": seenAt });
+    writeSeen("ws1", seen, fake);
+    const again = items({ ownerTasks: [], cards: [], seen: readSeen("ws1", fake), now: later });
+    expect(again[0]!.at).toBe(seenAt);
+    expect(withSeen(readSeen("ws1", fake), again, later)).toBeUndefined();
+    // An owner task sits at its own createdAt.
+    expect(items({ plans: [], cards: [], ownerTasks: [owner] })[0]!.at).toBe(later);
+  });
+
+  test("a button calls onAction with its verb", () => {
+    const calls: string[] = [];
+    const [q] = items({ plans: [], cards: [], ownerTasks: [question] });
+    const el = ActionLine({ action: q!, onAction: (a, verb, choice) => calls.push(`${a.id} ${verb} ${choice}`) });
+    const buttons = (el.props.children as unknown[]).flat(3).filter((c): c is { props: { role?: string; children: { props: { onClick: () => void } }[] } } => typeof c === "object" && c !== null && (c as { props?: { role?: string } }).props?.role === "group");
+    buttons[0]!.props.children[1]!.props.onClick();
+    expect(calls).toEqual(["q1 choose Code first"]);
   });
 });
 
