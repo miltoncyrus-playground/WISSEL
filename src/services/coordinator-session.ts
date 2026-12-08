@@ -110,11 +110,37 @@ export const KEEP_ALIVE_BACKOFF_MS = [1, 5, 30].map((m) => m * 60 * 1000);
  *  cap, or a refused start. */
 export type KeepAliveSkip = "cards" | "sign-in" | "cap" | "harness" | "untrusted";
 
+/**
+ * First-run trust (docs/SDD-project-coordinator.md §4.6). The spike, on
+ * 2026-12-08 against Claude Code 2.1.x and its docs (security, settings,
+ * cli-reference, permissions, permission-modes): Claude Code has no
+ * supported flag, setting or environment variable that trusts a folder
+ * for an interactive session without the trust prompt. Only `claude -p`
+ * skips the prompt, and the tmux host runs claude interactively. The one
+ * other way the docs name is editing `~/.claude.json` by hand, and Wissel
+ * never edits Claude Code's own config files. So there is no automatic
+ * path: a trusted folder starts as it is, and an untrusted one gets the
+ * one-time setup card (trustSetupOf below, shown by the pane), once.
+ * Recorded in docs/SDD-project-coordinator.md §4.6.
+ */
+
+/** A shell word: as it is when plain, else single-quoted. */
+const shellWord = (s: string): string => (/^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+
+/** The one-time setup (§4.6): the exact command that opens claude in the
+ *  coordinator's folder, on the harness's account, so the owner can
+ *  accept the trust prompt there. Claude trusts folders by exact path. */
+export function trustSetupOf(folder: string, harness: Pick<Harness, "env">): { folder: string; command: string } {
+  const dir = harness.env?.CLAUDE_CONFIG_DIR;
+  return { folder, command: `cd ${shellWord(folder)} && ${dir ? `CLAUDE_CONFIG_DIR=${shellWord(dir)} ` : ""}claude` };
+}
+
 /** A wanted session's keep-alive, for the pane (§4.2, §4.3). */
 export interface KeepAliveStatus {
   wanted: boolean;
-  /** Why the tick doesn't start it now. */
-  skipped?: { reason: KeepAliveSkip; text: string };
+  /** Why the tick doesn't start it now. An untrusted folder carries the
+   *  one-time setup's command (§4.6). */
+  skipped?: { reason: KeepAliveSkip; text: string; trust?: { folder: string; command: string } };
   /** Crashes and failed starts in a row since it was last live. */
   failures: number;
   /** After a crash: when keep-alive tries again. */
@@ -918,6 +944,8 @@ export class CoordinatorSessionHost {
       const was = k?.skipped?.reason;
       this.keepAlive.set(workstreamId, { failures: k?.failures ?? 0, ...(k?.retryAt !== undefined ? { retryAt: k.retryAt } : {}), ...(k?.lastError ? { lastError: k.lastError } : {}), skipped: refused });
       if (refused.reason === "sign-in" && this.row(workstreamId).lastError !== SIGN_IN_REQUIRED) this.setRow(workstreamId, { lastError: SIGN_IN_REQUIRED });
+      // The setup card's command cds into the folder: it must exist.
+      if (refused.trust) await mkdir(refused.trust.folder, { recursive: true });
       // The trust owner task, once per refusal (not every tick).
       const harness = this.harnessFor();
       if (refused.reason === "untrusted" && was !== "untrusted" && harness) await this.refuseUntrusted(ws, this.folderOf(workstreamId), harness);
@@ -967,7 +995,7 @@ export class CoordinatorSessionHost {
     if (!harness) return { reason: "harness", text: "no enabled claude-cli harness to run the coordinator session on" };
     const folder = this.folderOf(ws.id);
     const trusted = await (this.deps.isTrusted ?? ((f, h) => claudeTrustsFolder(f, h.env, this.deps.homeDir)))(folder, harness);
-    if (!trusted) return { reason: "untrusted", text: `claude doesn't trust the coordinator workspace ${folder} on the ${harness.id} account` };
+    if (!trusted) return { reason: "untrusted", text: `claude doesn't trust the coordinator workspace ${folder} on the ${harness.id} account`, trust: trustSetupOf(folder, harness) };
     return undefined;
   }
 
@@ -1118,11 +1146,13 @@ export class CoordinatorSessionHost {
   private async refuseUntrusted(ws: Workstream, folder: string, harness: Harness): Promise<StartOutcome> {
     const error = `claude doesn't trust the coordinator workspace ${folder} on the ${harness.id} account`;
     this.setRow(ws.id, { state: "failed", lastError: error });
-    const env = harness.env?.CLAUDE_CONFIG_DIR ? `CLAUDE_CONFIG_DIR=${harness.env.CLAUDE_CONFIG_DIR} ` : "";
+    // A project's coordinator shows the one-time setup card in its pane
+    // (docs/SDD-project-coordinator.md §4.6) instead of an owner task.
+    if (ws.projectHome) return { ok: false, error };
     await this.raiseOwnerTask({
       title: `Trust the coordinator workspace for ${ws.name}`,
       why: `The coordinator session for ${ws.name} runs in ${folder}, and claude refuses to run there on the ${harness.id} account until the folder is trusted. Decision cards carry on meanwhile.`,
-      steps: [`Run: cd ${folder} && ${env}claude, accept the trust dialog, then /exit`, "Restart the coordinator session"],
+      steps: [`Run: ${trustSetupOf(folder, harness).command}, accept the trust dialog, then /exit`, "Restart the coordinator session"],
     });
     return { ok: false, error };
   }

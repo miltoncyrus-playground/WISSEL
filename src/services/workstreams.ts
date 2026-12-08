@@ -297,8 +297,10 @@ export class WorkstreamStore {
    * after it, session mode on the tmux host. Its policy carries over from
    * the project's one workstream with only that project, when there is
    * exactly one; otherwise role decide with nothing decided alone.
+   * `carriedFrom` is that workstream's id, when made from one (§4.7: its
+   * session is stopped; the workstream itself is kept and still listed).
    */
-  ensureProjectHome(project: { id: string; name: string }): { workstream: Workstream; created: boolean } {
+  ensureProjectHome(project: { id: string; name: string }): { workstream: Workstream; created: boolean; carriedFrom?: string } {
     const had = this.projectHomeOf(project.id);
     if (had) return { workstream: had, created: false };
     const single = this.listShown().filter((w) => w.projects.length === 1 && w.projects[0]!.projectId === project.id);
@@ -315,7 +317,7 @@ export class WorkstreamStore {
       createdAt: this.clock().toISOString(),
     };
     this.db.run("INSERT INTO workstreams (id, body, createdAt) VALUES (?, ?, ?)", [ws.id, JSON.stringify(bodyOf(ws)), ws.createdAt]);
-    return { workstream: ws, created: true };
+    return { workstream: ws, created: true, ...(from ? { carriedFrom: single[0]!.id } : {}) };
   }
 
   /** Sets or clears a workstream's coordinator.wanted, keeping the rest. */

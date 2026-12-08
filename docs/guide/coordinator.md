@@ -278,7 +278,8 @@ landing, PR watching, digests and claims stay in code.
 3. Trust the session's workspace once: `cd
    ~/.wissel/coordinator/<workstreamId> && claude`, accept the trust
    dialog, then `/exit`. Start raises an owner task with the exact
-   command when it's missing.
+   command when it's missing. (A project's own coordinator shows this
+   as a card in its pane instead; see "A project's coordinator" below.)
 4. Start it: **Restart** in the window, or `POST
    /workstreams/:id/session/start`.
 
@@ -531,6 +532,82 @@ validity and agreement with each case's known good answer in code, and
 passes at 9 of 10 valid and 8 of 10 agreeing. Each run's scores are kept
 in `eval/history/decision-quality.jsonl`, so they can be compared over
 time. It makes real model calls (see `eval/README.md`).
+
+## A project's coordinator
+
+Each project can have its own coordinator: a chat pane where you tell
+the board what to do (`docs/SDD-project-coordinator.md`). Behind it is a
+workstream with only that project (`projectHome`), made the first time
+you open it, and kept out of the Workstreams list. Its session runs on
+the tmux host. Everything else works as for any workstream: the session
+row, transcript, decisions, inbox and `/workstreams/:id/...` routes.
+
+- **Open:** `POST /projects/:id/coordinator/open` makes the workstream
+  if needed, sets `coordinator.wanted` and starts the session when it
+  isn't up. `GET /projects/:id/coordinator` reads it.
+- **Kept up:** while `wanted` is set, the session host starts it again
+  after a crash (waiting 1, 5, then 30 minutes), and reconnects to it
+  after a board restart. It skips a session paused at the spend cap, or
+  one whose start would be refused, and the pane says why.
+- **Stop:** ⋯ Stop (`POST /projects/:id/coordinator/stop`) clears
+  `wanted` and stops it. Decision cards cover judgment until you open it
+  again.
+- **The pane:** a title line (the project, the status dot, ⋯), the chat
+  and one box, "Tell the board what to do". ⋯ holds Terminal, Decisions,
+  Log, Settings, Stop and Restart, and spend today.
+
+**Its policy.** When the project already has exactly one workstream
+with only that project, the coordinator takes that workstream's role,
+decider and lists. Otherwise it starts as role `decide` with nothing in
+`decideAlone`, so it asks before it acts. Widen it in ⋯ Settings.
+
+### First run: trusting the coordinator's folder
+
+Claude Code must trust the folder a session runs in, and it trusts
+folders by exact path. Each project's coordinator runs in
+`~/.wissel/coordinator/<workstreamId>`.
+
+Claude Code has no supported flag, setting or environment variable that
+trusts a folder for an interactive session without its prompt (checked
+against Claude Code 2.1.x and its docs on 2026-12-08). Only `claude -p`
+skips the prompt, and the coordinator session is interactive. Wissel
+never edits Claude Code's own config files, such as `~/.claude.json`, to
+trust it for you.
+
+So the first time, the pane shows one card in place of the problem
+line:
+
+> One-time setup: let Claude Code trust Wissel's coordinator folder.
+> Run `<command>` in a terminal on this host, then press Check again.
+
+The command is exact for this coordinator, for example `cd
+/home/you/.wissel/coordinator/<workstreamId> && claude`. When the
+harness sets `CLAUDE_CONFIG_DIR`, the command sets it too, so the trust
+lands on the account the session uses. Copy puts the command on the
+clipboard. Run it, choose Yes at Claude Code's trust prompt, type
+`/exit`, then press **Check again**. Wissel checks the trust again and
+starts the session. Once the folder is trusted the card never comes
+back. A folder that is already trusted starts without the card.
+
+For a project's coordinator the card replaces the owner task that other
+workstreams get for the same step.
+
+### Migration from a workstream per project
+
+Nothing changes until you open a project's coordinator, and nothing is
+deleted:
+- **Existing workstreams** keep working as they are, with their window
+  in the Workstreams list. Multi-project workstreams are not changed at
+  all.
+- **The first open** of a project makes its coordinator. When the
+  project has one workstream with only that project, the coordinator
+  takes that workstream's policy. For WISSEL that is "Ready for first
+  users".
+- **That old workstream's session is stopped**, since the project's
+  coordinator now takes over. The workstream stays in the Workstreams
+  list with its policy, decisions, transcript and conversation, and you
+  can start its session again from its window. Later opens don't stop
+  it again.
 
 ## The coordinator window
 

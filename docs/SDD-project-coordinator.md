@@ -192,6 +192,19 @@ it. If none does, the pane shows one card the first time:
 The card shows a copy button and the exact command. Wissel never edits
 Claude Code's own config files.
 
+**Spike finding (card P6, 2026-12-08):** none exists. Claude Code 2.1.x
+and its docs (security, settings, CLI reference, permissions, permission
+modes) name no flag, setting or environment variable that trusts a
+folder for an interactive session without the prompt. `claude -p` skips
+the prompt, but the tmux host runs claude interactively; bypass
+permissions mode is not documented to skip it. The only other way named
+is setting `hasTrustDialogAccepted` in `~/.claude.json` by hand, which
+Wissel must not do. So the pane shows the one-time card: keep-alive's
+untrusted skip carries `trust: { folder, command }`, the command being
+`cd <folder> && [CLAUDE_CONFIG_DIR=<dir> ]claude`, and Check again opens
+the coordinator again, which checks the trust again. A project's
+coordinator gets the card instead of the owner task.
+
 ### 4.7 Migration
 
 - **Existing workstreams:** they keep working.

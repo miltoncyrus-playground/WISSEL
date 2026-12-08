@@ -2,7 +2,8 @@
 // §4.5): a title line (the project's name, the status dot and its word,
 // ⋯), the chat, and one box, "Tell the board what to do". A problem (a
 // refused start, a crash waiting for its backoff) is one line under the
-// title with "Try again"; it never fills the pane.
+// title with "Try again"; it never fills the pane. Until claude trusts the
+// coordinator's folder, the one-time setup card (§4.6) takes its place.
 //
 // Everything else is today's coordinator window, moved behind ⋯: Terminal
 // (xterm and the attach line), Decisions, Log (channel and gate), Settings
@@ -44,6 +45,7 @@ import {
   sessionControl,
   sessionUp,
   sessionUsage,
+  trustSetupOf,
   setCoordinatorHost,
   setCoordinatorMode,
   setDailyCap,
@@ -57,6 +59,7 @@ import {
   type SessionData,
   type SessionHost,
   type SessionRow,
+  type TrustSetup,
   type WindowData,
   type WriteResult,
 } from "../coordinator";
@@ -242,6 +245,39 @@ function PaneSettings({ data, session, projectName, actions }: { data: WindowDat
   );
 }
 
+/** The one-time setup card (§4.6): Claude Code has no supported way to
+ *  trust a folder without its prompt, and Wissel never edits Claude Code's
+ *  own config files, so the owner runs claude there once. Check again
+ *  opens the coordinator again, which checks the trust again. */
+export function TrustSetupCard({ setup, onCheckAgain }: { setup: TrustSetup; onCheckAgain: () => void }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="pc-trust" role="status" aria-label="One-time setup">
+      <p>
+        <strong>One-time setup:</strong> let Claude Code trust Wissel's coordinator folder. Run <code>{setup.command}</code> in a terminal on this host, then press Check again.
+      </p>
+      <p className="pc-trust-hint">Claude Code asks whether to trust {setup.folder}: choose Yes, then type /exit.</p>
+      <div className="pc-trust-actions">
+        <button
+          type="button"
+          aria-label="Copy the command"
+          onClick={() => {
+            void navigator.clipboard?.writeText(setup.command).then(
+              () => setCopied(true),
+              () => setCopied(false),
+            );
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+        <button type="button" onClick={onCheckAgain}>
+          Check again
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * The pane, for one project coordinator's data. Pure: what it does goes
  * through `actions`, and which part of ⋯ is open is `menu` (undefined is
@@ -254,6 +290,7 @@ export function ProjectCoordinatorPane({
   menu,
   actions,
   startError,
+  trustSetup,
   notice,
   today = utcToday(),
   chat = [],
@@ -264,6 +301,9 @@ export function ProjectCoordinatorPane({
   menu?: PaneMenu;
   actions: PaneActions;
   startError?: string;
+  /** Set while claude doesn't trust the coordinator's folder: the setup
+   *  card shows instead of the problem line. */
+  trustSetup?: TrustSetup;
   notice?: string;
   today?: string;
   /** The chat actions (§4.4), joined to the transcript by time. */
@@ -291,7 +331,9 @@ export function ProjectCoordinatorPane({
           ⋯
         </button>
       </header>
-      {problem ? (
+      {trustSetup ? (
+        <TrustSetupCard setup={trustSetup} onCheckAgain={actions.onTryAgain} />
+      ) : problem ? (
         <p className="pc-problem" role="status">
           <span className="pc-problem-text">{problem}</span>{" "}
           <button type="button" onClick={actions.onTryAgain}>
@@ -370,6 +412,7 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
   const projects = useProjects();
   const [workstreamId, setWorkstreamId] = useState<string | undefined>();
   const [startError, setStartError] = useState<string | undefined>();
+  const [trustSetup, setTrustSetup] = useState<TrustSetup | undefined>();
   const [data, setData] = useState<WindowData | undefined>();
   const [menu, setMenu] = useState<PaneMenu | undefined>();
   const [error, setError] = useState<string | undefined>();
@@ -391,6 +434,7 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
     const b = r.body as OpenedCoordinator;
     setWorkstreamId(b.workstreamId);
     setStartError(b.startError);
+    setTrustSetup(trustSetupOf(b.keepAlive));
     takeRow(b.row);
     refreshJudgment(b.workstreamId);
   }, [projectId, takeRow, refreshJudgment]);
@@ -508,6 +552,7 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
         if (r.kind === "done") takeRow((r.body as { row?: SessionRow }).row);
         else setError(r.message);
         setStartError(undefined);
+        setTrustSetup(undefined);
         load();
       })(),
     onRestart: () =>
@@ -541,7 +586,7 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
 
   return (
     <>
-      <ProjectCoordinatorPane projectName={projectName} data={data} session={session} menu={menu} actions={actions} startError={startError} notice={notice} chat={chat} />
+      <ProjectCoordinatorPane projectName={projectName} data={data} session={session} menu={menu} actions={actions} startError={startError} trustSetup={trustSetup} notice={notice} chat={chat} />
       {error ? (
         <p role="alert" className="ws-error">
           {error}
