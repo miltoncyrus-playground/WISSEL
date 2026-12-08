@@ -339,8 +339,8 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
     onStop: () =>
       void (async () => {
         const r = await stopProjectCoordinator(projectId);
-        if (r.kind === "error") setError(r.message);
-        else takeRow((r.body as { row?: SessionRow }).row);
+        if (r.kind === "done") takeRow((r.body as { row?: SessionRow }).row);
+        else setError(r.message);
         setStartError(undefined);
         load();
       })(),
@@ -350,8 +350,8 @@ export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
         await open();
         if (!wasUp) return;
         const r = await sessionControl(workstreamId, "restart");
-        if (r.kind === "error") setError(r.message);
-        else takeRow((r.body as { row?: SessionRow }).row);
+        if (r.kind === "done") takeRow((r.body as { row?: SessionRow }).row);
+        else setError(r.message);
       })(),
     onFlip: (id) => void write(() => post(`/decisions/${encodeURIComponent(id)}/flip`)),
     onRole: (pid, role) => void write(() => post(`/workstreams/${w}/projects/${encodeURIComponent(pid)}/role`, { role }), () => post(`/workstreams/${w}/projects/${encodeURIComponent(pid)}/role`, { role, confirm: true })),
