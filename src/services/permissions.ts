@@ -309,6 +309,9 @@ export const WRITE_ROUTES: RouteRule[] = [
   r("DELETE", "/projects/*", ["project.register"], "project"),
   r("POST", "/projects/*/merge-gate", ["project.settings"], "project"),
   r("POST", "/projects/*/settings", ["project.settings"], "project"),
+  // A project's own coordinator (docs/SDD-project-coordinator.md §5).
+  r("POST", "/projects/*/coordinator/open", ["policy.edit"], "project"),
+  r("POST", "/projects/*/coordinator/stop", ["policy.edit"], "project"),
   // Harnesses and MCP servers.
   r("POST", "/harnesses/*/enable", ["harness.manage"]),
   r("POST", "/harnesses/*/disable", ["harness.manage"]),

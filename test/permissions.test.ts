@@ -18,7 +18,7 @@ const SERVER_WRITES: [string, string][] = [
   ["POST", "/owner-tasks"], ["POST", "/owner-tasks/o1/done"], ["POST", "/owner-tasks/o1/dismiss"],
   ["POST", "/pipelines"], ["PUT", "/pipelines/p1"], ["DELETE", "/pipelines/p1"], ["POST", "/pipelines/p1/run"],
   ["POST", "/schedules"], ["PATCH", "/schedules/s1"], ["DELETE", "/schedules/s1"], ["POST", "/schedules/s1/run-now"],
-  ["POST", "/projects/local"], ["POST", "/projects/clone"], ["DELETE", "/projects/p1"], ["POST", "/projects/p1/merge-gate"], ["POST", "/projects/p1/settings"],
+  ["POST", "/projects/local"], ["POST", "/projects/clone"], ["DELETE", "/projects/p1"], ["POST", "/projects/p1/merge-gate"], ["POST", "/projects/p1/settings"], ["POST", "/projects/p1/coordinator/open"], ["POST", "/projects/p1/coordinator/stop"],
   ["POST", "/harnesses/h1/enable"], ["POST", "/harnesses/h1/disable"], ["POST", "/harnesses/h1/model"],
   ["POST", "/mcp-servers"], ["POST", "/mcp-servers/m1/enable"], ["POST", "/mcp-servers/m1/disable"], ["POST", "/mcp-servers/m1/tools/search/trust"],
   ["POST", "/tickets/ABC-1/comment"], ["POST", "/tickets/ABC-1/transition"],

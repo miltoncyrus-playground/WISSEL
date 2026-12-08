@@ -70,6 +70,11 @@ export interface Workstream {
   /** How judgment runs (docs/SDD-coordinator-session.md §3, §4.6): in a
    *  coordinator session, or as decision cards. Unset is cards. */
   coordinator?: WorkstreamCoordinator;
+  /** Set on a project's own coordinator (docs/SDD-project-coordinator.md
+   *  §3): it has exactly that one project, is named after it, is made on
+   *  the first open, at most one per project, and is never shown in the
+   *  Workstreams list. Only ensureProjectHome sets it. */
+  projectHome?: string;
   createdAt: string;
 }
 
@@ -85,6 +90,10 @@ export interface WorkstreamCoordinator {
   dailySpendUsd?: number;
   /** Unset is "stream". */
   host?: CoordinatorHostKind;
+  /** A project coordinator's switch (docs/SDD-project-coordinator.md §3):
+   *  set by POST /projects/:id/coordinator/open, cleared by .../stop. It
+   *  is what keeps the session up. Not settable through PATCH. */
+  wanted?: boolean;
 }
 /** The cap when the workstream sets none (§4.6). */
 export const DEFAULT_DAILY_SPEND_USD = 5;
@@ -265,12 +274,61 @@ export class WorkstreamStore {
     return r ? toWorkstream(r) : undefined;
   }
 
-  /** The workstream a project belongs to (a project is in at most one). */
-  forProject(projectId: string): Workstream | undefined {
-    return this.list().find((w) => w.projects.some((p) => p.projectId === projectId));
+  /** The workstreams the Workstreams list shows: all but the projects'
+   *  own coordinators. */
+  listShown(): Workstream[] {
+    return this.list().filter((w) => !w.projectHome);
   }
 
-  /** A project already in another workstream, or undefined. */
+  /** The workstream a project belongs to (a project is in at most one).
+   *  A project's own coordinator is not counted: see projectHomeOf. */
+  forProject(projectId: string): Workstream | undefined {
+    return this.listShown().find((w) => w.projects.some((p) => p.projectId === projectId));
+  }
+
+  /** The project's own coordinator workstream, if it has been made. */
+  projectHomeOf(projectId: string): Workstream | undefined {
+    return this.list().find((w) => w.projectHome === projectId);
+  }
+
+  /**
+   * The project's own coordinator workstream, made on the first call
+   * (docs/SDD-project-coordinator.md §3): exactly that one project, named
+   * after it, session mode on the tmux host. Its policy carries over from
+   * the project's one workstream with only that project, when there is
+   * exactly one; otherwise role decide with nothing decided alone.
+   */
+  ensureProjectHome(project: { id: string; name: string }): { workstream: Workstream; created: boolean } {
+    const had = this.projectHomeOf(project.id);
+    if (had) return { workstream: had, created: false };
+    const single = this.listShown().filter((w) => w.projects.length === 1 && w.projects[0]!.projectId === project.id);
+    const from = single.length === 1 ? single[0]!.projects[0]! : undefined;
+    const entry: WorkstreamProject = from
+      ? { projectId: project.id, role: from.role, ...(from.decider ? { decider: from.decider } : {}), decideAlone: [...from.decideAlone], mustAsk: [...from.mustAsk], never: [...from.never] }
+      : { projectId: project.id, role: "decide", decideAlone: [], mustAsk: [], never: [] };
+    const ws: Workstream = {
+      id: randomUUID(),
+      name: (project.name.trim() || project.id).slice(0, 100),
+      projects: [entry],
+      coordinator: { mode: "session", host: "tmux", wanted: false },
+      projectHome: project.id,
+      createdAt: this.clock().toISOString(),
+    };
+    this.db.run("INSERT INTO workstreams (id, body, createdAt) VALUES (?, ?, ?)", [ws.id, JSON.stringify(bodyOf(ws)), ws.createdAt]);
+    return { workstream: ws, created: true };
+  }
+
+  /** Sets or clears a workstream's coordinator.wanted, keeping the rest. */
+  setWanted(id: string, wanted: boolean): Workstream | undefined {
+    const ws = this.get(id);
+    if (!ws) return undefined;
+    const next: Workstream = { ...ws, coordinator: { mode: ws.coordinator?.mode ?? "session", ...ws.coordinator, wanted } };
+    this.db.run("UPDATE workstreams SET body = ? WHERE id = ?", [JSON.stringify(bodyOf(next)), id]);
+    return next;
+  }
+
+  /** A project already in another workstream, or undefined. A project's
+   *  own coordinator doesn't count (forProject leaves it out). */
   private conflict(projects: WorkstreamProject[], exceptId?: string): string | undefined {
     for (const p of projects) {
       const other = this.forProject(p.projectId);
@@ -288,11 +346,14 @@ export class WorkstreamStore {
   }
 
   /** Edits anything but an existing project's role: that goes through
-   *  setRole. Projects may be added (with their role) or removed. */
+   *  setRole. Projects may be added (with their role) or removed, except
+   *  on a project's own coordinator. coordinator.wanted is kept. */
   update(id: string, patch: Partial<WorkstreamInput>): { ok: true; workstream: Workstream } | { ok: false; status: 404 | 400 | 409; error: string } {
     const ws = this.get(id);
     if (!ws) return { ok: false, status: 404, error: "no such workstream" };
     if (patch.projects) {
+      // A project's own coordinator keeps exactly its one project.
+      if (ws.projectHome && (patch.projects.length !== 1 || patch.projects[0]!.projectId !== ws.projectHome)) return { ok: false, status: 400, error: `this is project ${ws.projectHome}'s own coordinator: its projects stay exactly that one project` };
       for (const p of patch.projects) {
         const before = ws.projects.find((q) => q.projectId === p.projectId);
         if (before && before.role !== p.role) return { ok: false, status: 409, error: `the role of project ${p.projectId} changes only through POST /workstreams/${id}/projects/${p.projectId}/role, with a confirm step` };
