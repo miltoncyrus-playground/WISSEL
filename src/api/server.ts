@@ -1878,7 +1878,8 @@ export function createApp(
         const seg = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
         const projectIds = new Set((await projects.list()).map((p) => p.id));
         const exists = (id: string) => projectIds.has(id);
-        if (seg.length === 1 && req.method === "GET") return json(workstreams.list());
+        // Projects' own coordinators aren't listed (docs/SDD-project-coordinator.md §3).
+        if (seg.length === 1 && req.method === "GET") return json(workstreams.listShown());
         if (seg.length === 1 && req.method === "POST") {
           const check = workstreamCheck(await req.json().catch(() => undefined), exists);
           if (!check.ok) return json({ error: check.error }, 400);
@@ -2126,6 +2127,41 @@ export function createApp(
           return json(r.workstream);
         }
         return notFound();
+      }
+
+      // A project's own coordinator (docs/SDD-project-coordinator.md §3,
+      // §5): a workstream with projectHome, made on the first open. Open
+      // and stop need policy.edit on the project (WRITE_ROUTES; the owner
+      // when sign-in is off), the read board.read. The chat, terminal and
+      // settings use the workstream's own /workstreams/:id routes.
+      if (workstreams && sessionHost && url.pathname.startsWith("/projects/")) {
+        const seg = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+        if (seg.length >= 3 && seg.length <= 4 && seg[2] === "coordinator") {
+          const project = (await projects.list()).find((p) => p.id === seg[1]);
+          if (!project) return notFound();
+          if (seg.length === 3 && req.method === "GET") {
+            const ws = workstreams.projectHomeOf(project.id);
+            return json(ws ? { workstreamId: ws.id, row: sessionHost.row(ws.id) } : {});
+          }
+          if (seg.length === 4 && seg[3] === "open" && req.method === "POST") {
+            const { workstream } = workstreams.ensureProjectHome(project);
+            workstreams.setWanted(workstream.id, true);
+            // start() is a no-op when the session is up, and joins one
+            // already starting, so a second open starts nothing more. A
+            // refusal (sign-in off, untrusted, no harness) still opens the
+            // pane: it shows why.
+            const started = await sessionHost.start(workstream.id);
+            return json({ workstreamId: workstream.id, row: sessionHost.row(workstream.id), ...(started.ok ? {} : { startError: started.error }) });
+          }
+          if (seg.length === 4 && seg[3] === "stop" && req.method === "POST") {
+            const ws = workstreams.projectHomeOf(project.id);
+            if (!ws) return json({});
+            workstreams.setWanted(ws.id, false);
+            await sessionHost.stop(ws.id);
+            return json({ workstreamId: ws.id, row: sessionHost.row(ws.id) });
+          }
+          return json({ error: "use GET /projects/:id/coordinator, or POST .../open or .../stop" }, 405);
+        }
       }
 
       // The PR watcher (docs/SDD-coordinator.md §4.7): every watched
@@ -3685,7 +3721,12 @@ if (import.meta.main) {
     const id = parts[1];
     if (!id || from === "instance") return undefined;
     if (from === "project") return { projectId: id, ...(placeWorkstreams.forProject(id) ? { workstreamId: placeWorkstreams.forProject(id)!.id } : {}) };
-    if (from === "workstream") return { workstreamId: id };
+    // A project's own coordinator is also at its project, so policy.edit
+    // there reaches its /workstreams/:id routes as it does .../open.
+    if (from === "workstream") {
+      const home = placeWorkstreams.get(id)?.projectHome;
+      return { workstreamId: id, ...(home ? { projectId: home } : {}) };
+    }
     const card = await board.get(id);
     if (!card) return undefined;
     const project = card.repo ? (await placeProjects.list()).find((p) => p.path === card.repo) : undefined;
