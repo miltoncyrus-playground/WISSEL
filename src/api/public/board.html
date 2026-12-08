@@ -188,6 +188,9 @@
   .coord-dock-head a { margin-left: auto; font-weight: 600; font-size: 12px; color: var(--ink-muted); }
   .coord-dock-head button { font: inherit; font-size: 18px; line-height: 1; border: 0; background: none; color: var(--ink-muted); cursor: pointer; padding: 2px 6px; }
   .coord-dock iframe { flex: 1; width: 100%; border: 0; background: var(--page); }
+  /* A project row's Coordinator button (docs/SDD-project-coordinator.md §4.1). */
+  .coord-btn[data-dot="live"] { color: #1a9e55; }
+  .coord-btn[data-dot="starting"], .coord-btn[data-dot="paused"] { color: #b8860b; }
   @media (min-width: 1100px) { body.dock-open .shell { margin-right: min(440px, 100vw); } }
   /* The top bar wraps: its controls on the first row, the account line
      on a full-width row of its own below them (see .accounts-line). A
@@ -7623,6 +7626,27 @@
 
     var side = document.createElement("div");
     side.style.flex = "none";
+    side.style.display = "flex"; side.style.gap = "8px";
+    // The project's coordinator (docs/SDD-project-coordinator.md §4.1): the
+    // dot is GET /projects/:id/coordinator's session row (coordinatorDot in
+    // board-dock.js); the button opens its pane in the dock.
+    var coordBtn = document.createElement("button");
+    coordBtn.type = "button";
+    coordBtn.className = "live-output-btn coord-btn";
+    function paintCoordinator(info) {
+      var s = coordinatorDot(info, new Date().toISOString().slice(0, 10));
+      coordBtn.textContent = s.glyph + " Coordinator";
+      coordBtn.setAttribute("data-dot", s.dot);
+      coordBtn.setAttribute("aria-label", "Coordinator for " + p.name + ": " + s.word);
+      coordBtn.title = "Coordinator: " + s.word;
+    }
+    paintCoordinator(undefined);
+    fetch("/projects/" + encodeURIComponent(p.id) + "/coordinator").then(function (r) { return r.ok ? r.json() : undefined; }).then(paintCoordinator).catch(function () {});
+    coordBtn.addEventListener("click", function () {
+      if (typeof window.openProjectCoordinator === "function") window.openProjectCoordinator(p.id);
+      else window.location.assign("/app#/project/" + encodeURIComponent(p.id) + "/coordinator");
+    });
+    side.appendChild(coordBtn);
     var removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.className = "live-output-btn";

@@ -31,6 +31,10 @@ export interface Route {
    *  (docs/SDD-coordinator.md §4.14). Not a tab: reached from the rail,
    *  You and the palette. */
   workstreamId?: string;
+  /** `#/project/<id>/coordinator`: one project's coordinator pane
+   *  (docs/SDD-project-coordinator.md §4.1), reached from its row's
+   *  Coordinator button. */
+  projectId?: string;
   /** False when the hash named nothing we know and we fell back. */
   known: boolean;
 }
@@ -43,6 +47,17 @@ export function parseRoute(hash: string): Route {
   const path = hash.replace(/^#/, "").replace(/^\/+|\/+$/g, "");
   if (!path) return { screen: DEFAULT_SCREEN, known: true };
   const [head, ...rest] = path.split("/");
+  if (head === "project") {
+    if (rest.length === 2 && rest[1] === "coordinator") {
+      try {
+        const projectId = decodeURIComponent(rest[0]!);
+        if (projectId) return { screen: "coordinator", projectId, known: true };
+      } catch {
+        // Bad percent-encoding: the default screen instead.
+      }
+    }
+    return { screen: DEFAULT_SCREEN, known: false };
+  }
   if (head === "coordinator") {
     if (rest.length === 0) return { screen: "coordinator", known: true };
     if (rest.length === 1) {
@@ -73,7 +88,11 @@ export function isEmbedded(search: string): boolean {
   return new URLSearchParams(search).get("embed") === "1";
 }
 
-export function routeHash(route: { screen: ScreenId; taskId?: string; workstreamId?: string }): string {
+/** The hash of a project's coordinator pane. */
+export const projectCoordinatorHash = (projectId: string) => `#/project/${encodeURIComponent(projectId)}/coordinator`;
+
+export function routeHash(route: { screen: ScreenId; taskId?: string; workstreamId?: string; projectId?: string }): string {
+  if (route.projectId) return projectCoordinatorHash(route.projectId);
   if (route.workstreamId) return `#/${route.screen}/${encodeURIComponent(route.workstreamId)}`;
   return route.taskId ? `#/${route.screen}/${encodeURIComponent(route.taskId)}` : `#/${route.screen}`;
 }

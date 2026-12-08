@@ -71,6 +71,9 @@ const BOARD_HTML_DEFAULT_SPECS: string[] = [
   "settings.spec.ts",
   // Setup > Checks (board-checks.js) lives in board.html.
   "setup-checks.spec.ts",
+  // The Projects tab's Coordinator button opens the dock
+  // (docs/SDD-project-coordinator.md §4.1).
+  "project-coordinator.spec.ts",
 ];
 
 /** board.html itself (not its JS modules) also carries the header link
@@ -100,23 +103,23 @@ export const FILE_RULES: FileRule[] = [
   },
   {
     description:
-      "app/ is the wissel app (docs/SDD-wissel-app.md), its own Vite app served at /app by src/api/serve-app.ts; app.spec.ts (the shell, and the Board tab's Scheduled section and Starts chip from app/src/schedules.ts and components/ScheduledSection.tsx, docs/SDD-schedules.md §3.8), app-look.spec.ts (light and dark, header nav), feed.spec.ts (the Feed screen), listen.spec.ts (Listen and the mini-player), ask.spec.ts (Ask), ask-control.spec.ts (Ask's board controls, Confirm and Undo), voice.spec.ts (Ask's voice notes and Play reply), you.spec.ts (You, Wrapped and agent faces), coordinator.spec.ts (the coordinator window), coordinator-session.spec.ts (its Conversation tab as the session's chat, docs/SDD-coordinator-session.md §4.5) and coordinator-terminal.spec.ts (its Terminal tab, docs/SDD-coordinator-tmux.md §4.7) open /app.",
+      "app/ is the wissel app (docs/SDD-wissel-app.md), its own Vite app served at /app by src/api/serve-app.ts; app.spec.ts (the shell, and the Board tab's Scheduled section and Starts chip from app/src/schedules.ts and components/ScheduledSection.tsx, docs/SDD-schedules.md §3.8), app-look.spec.ts (light and dark, header nav), feed.spec.ts (the Feed screen), listen.spec.ts (Listen and the mini-player), ask.spec.ts (Ask), ask-control.spec.ts (Ask's board controls, Confirm and Undo), voice.spec.ts (Ask's voice notes and Play reply), you.spec.ts (You, Wrapped and agent faces), coordinator.spec.ts (the coordinator window), coordinator-session.spec.ts (its Conversation tab as the session's chat, docs/SDD-coordinator-session.md §4.5), coordinator-terminal.spec.ts (its Terminal tab, docs/SDD-coordinator-tmux.md §4.7) and project-coordinator.spec.ts (a project's coordinator pane and the Board tab's Coordinator button, docs/SDD-project-coordinator.md §4.1) open /app.",
     match: (p) => p === "app" || p.startsWith("app/") || p === "src/api/serve-app.ts",
-    resolve: () => ["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "voice.spec.ts", "you.spec.ts"],
+    resolve: () => ["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "project-coordinator.spec.ts", "voice.spec.ts", "you.spec.ts"],
   },
   {
     description:
-      "coordinator-session.ts and coordinator-transcript.ts are the session host and its transcript (docs/SDD-coordinator-session.md §4.1, §4.4); test/fixtures/claude-stream/claude is the stand-in the e2e PATH's claude hands sessions to, and e2e/fixtures/coordinator-session-script.json its script (WISSEL_COORDINATOR_SESSION_SCRIPT). Verified (grep): coordinator-session.spec.ts starts a stream session and coordinator-terminal.spec.ts a tmux one, both through them.",
+      "coordinator-session.ts and coordinator-transcript.ts are the session host and its transcript (docs/SDD-coordinator-session.md §4.1, §4.4); test/fixtures/claude-stream/claude is the stand-in the e2e PATH's claude hands sessions to, and e2e/fixtures/coordinator-session-script.json its script (WISSEL_COORDINATOR_SESSION_SCRIPT). Verified (grep): coordinator-session.spec.ts starts a stream session, and coordinator-terminal.spec.ts and project-coordinator.spec.ts a tmux one, all through them.",
     match: (p) =>
       p === "src/services/coordinator-session.ts" || p === "src/services/coordinator-transcript.ts" || p === "test/fixtures/claude-stream/claude" || p === "e2e/fixtures/coordinator-session-script.json",
-    resolve: () => ["coordinator-session.spec.ts", "coordinator-terminal.spec.ts"],
+    resolve: () => ["coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "project-coordinator.spec.ts"],
   },
   {
     description:
-      "coordinator-tmux.ts, coordinator-transcript-tail.ts and terminal-bridge.ts are the tmux host, its transcript tailer and the browser terminal's websocket (docs/SDD-coordinator-tmux.md §4.1, §4.4, §4.7); test/fixtures/claude-stream/interactive.ts is the stand-in's interactive mode a tmux session runs. Verified (grep): only coordinator-terminal.spec.ts starts a session on the tmux host.",
+      "coordinator-tmux.ts, coordinator-transcript-tail.ts and terminal-bridge.ts are the tmux host, its transcript tailer and the browser terminal's websocket (docs/SDD-coordinator-tmux.md §4.1, §4.4, §4.7); test/fixtures/claude-stream/interactive.ts is the stand-in's interactive mode a tmux session runs. Verified (grep): coordinator-terminal.spec.ts and project-coordinator.spec.ts start a session on the tmux host and open its Terminal.",
     match: (p) =>
       p === "src/services/coordinator-tmux.ts" || p === "src/services/coordinator-transcript-tail.ts" || p === "src/services/terminal-bridge.ts" || p === "test/fixtures/claude-stream/interactive.ts",
-    resolve: () => ["coordinator-terminal.spec.ts"],
+    resolve: () => ["coordinator-terminal.spec.ts", "project-coordinator.spec.ts"],
   },
   {
     description:

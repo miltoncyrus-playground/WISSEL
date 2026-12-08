@@ -1,7 +1,8 @@
 import { statusText, useUiMode } from "../uiMode";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { fetchProjectGit } from "../api";
-import { routeHash } from "../routes";
+import { coordinatorButtonDot, fetchProjectCoordinator, type ProjectCoordinatorInfo } from "../coordinator";
+import { projectCoordinatorHash, routeHash } from "../routes";
 import type { ProjectGit, ProjectInfo } from "../types";
 import { useProjects } from "../useProjects";
 
@@ -42,6 +43,7 @@ function ProjectRow({ project }: { project: ProjectInfo }) {
   const [git, setGit] = useState<ProjectGit | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const coordinator = useProjectCoordinator(project.id);
 
   async function load() {
     setBusy(true);
@@ -69,6 +71,7 @@ function ProjectRow({ project }: { project: ProjectInfo }) {
           <span className="task-sub">{git ? gitLine(git.status) : open && busy ? "Reading…" : project.path}</span>
         </span>
       </button>
+      <CoordinatorButton project={project} info={coordinator} />
       {open && (
         <div className="project-body">
           {error && (
@@ -84,6 +87,48 @@ function ProjectRow({ project }: { project: ProjectInfo }) {
         </div>
       )}
     </li>
+  );
+}
+
+/** How often a row's dot reads GET /projects/:id/coordinator again. */
+const DOT_REFRESH_MS = 30_000;
+
+/** The project's coordinator as GET /projects/:id/coordinator has it, read
+ *  on mount and every DOT_REFRESH_MS; undefined until the first answer or
+ *  when it fails (the dot is then off). */
+function useProjectCoordinator(projectId: string): ProjectCoordinatorInfo | undefined {
+  const [info, setInfo] = useState<ProjectCoordinatorInfo | undefined>();
+  useEffect(() => {
+    let live = true;
+    const read = () =>
+      fetchProjectCoordinator(projectId).then(
+        (i) => {
+          if (live) setInfo(i);
+        },
+        () => undefined,
+      );
+    void read();
+    const id = setInterval(() => void read(), DOT_REFRESH_MS);
+    return () => {
+      live = false;
+      clearInterval(id);
+    };
+  }, [projectId]);
+  return info;
+}
+
+/** A project row's Coordinator button (docs/SDD-project-coordinator.md
+ *  §4.1): the status dot (● live, ○ off, ◐ starting or paused at the cap)
+ *  and a link to the project's coordinator pane, which opens it. */
+export function CoordinatorButton({ project, info, today = new Date().toISOString().slice(0, 10) }: { project: Pick<ProjectInfo, "id" | "name">; info: ProjectCoordinatorInfo | undefined; today?: string }) {
+  const s = coordinatorButtonDot(info, today);
+  return (
+    <a className={`coord-btn coord-dot-${s.dot}`} href={projectCoordinatorHash(project.id)} aria-label={`Coordinator for ${project.name}: ${s.word}`} title={`Coordinator: ${s.word}`}>
+      <span className="coord-dot" aria-hidden="true">
+        {s.glyph}
+      </span>{" "}
+      Coordinator
+    </a>
   );
 }
 
