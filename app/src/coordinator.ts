@@ -456,6 +456,27 @@ export function paneStatus(row: SessionRow | undefined, today: string): { dot: P
   return { dot: "stopped", word: "stopped" };
 }
 
+/** GET /projects/:id/coordinator: the project's workstream and its session
+ *  row, both absent before the first open. */
+export interface ProjectCoordinatorInfo {
+  workstreamId?: string;
+  row?: SessionRow;
+}
+
+export const fetchProjectCoordinator = (projectId: string) => get<ProjectCoordinatorInfo>(`/projects/${encodeURIComponent(projectId)}/coordinator`);
+
+/** The Coordinator button's dot glyph (§4.1): ● live, ○ off, ◐ starting or
+ *  paused at the cap. */
+export const DOT_GLYPH: Record<PaneDot, string> = { live: "●", starting: "◐", paused: "◐", stopped: "○" };
+
+/** The Coordinator button's dot and its word, from GET
+ *  /projects/:id/coordinator. No coordinator yet, or no answer, is off. */
+export function coordinatorButtonDot(info: ProjectCoordinatorInfo | undefined, today: string): { dot: PaneDot; glyph: string; word: string } {
+  const { dot } = paneStatus(info?.row, today);
+  const word = dot === "stopped" ? "off" : dot === "paused" ? "paused at the spend cap" : dot;
+  return { dot, glyph: DOT_GLYPH[dot], word };
+}
+
 /** The one problem line under the title (§4.3), or none: a refused start,
  *  a failed session, or one that stopped with an error while wanted (a
  *  crash, waiting for its backoff). The cap is in the status word, and a

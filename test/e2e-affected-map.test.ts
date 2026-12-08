@@ -24,6 +24,7 @@ const ALL_SPECS = [
   "new-task.spec.ts",
   "pipeline-editor.spec.ts",
   "pipelines.spec.ts",
+  "project-coordinator.spec.ts",
   "projects.spec.ts",
   "schedules.spec.ts",
   "settings.spec.ts",
@@ -99,25 +100,25 @@ describe("resolveAffectedSpecs", () => {
   test("app/** and its server file resolve to the six /app specs only", () => {
     for (const path of ["app/src/App.tsx", "app/package.json", "src/api/serve-app.ts"]) {
       const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
-      expect(result.specs).toEqual(["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "voice.spec.ts", "you.spec.ts"]);
+      expect(result.specs).toEqual(["app-look.spec.ts", "app.spec.ts", "ask-control.spec.ts", "ask.spec.ts", "coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "coordinator.spec.ts", "feed.spec.ts", "listen.spec.ts", "project-coordinator.spec.ts", "voice.spec.ts", "you.spec.ts"]);
       expect(result.fullSuite).toBe(false);
     }
     // Not a prefix match on "app": a top-level "apps/" would be novel.
     expect(resolveAffectedSpecs([{ path: "apps/x.ts" }], ALL_SPECS).fullSuite).toBe(true);
   });
 
-  test("the coordinator session's host, transcript, stand-in and e2e script resolve to the two session specs only", () => {
+  test("the coordinator session's host, transcript, stand-in and e2e script resolve to the three session specs only", () => {
     for (const path of ["src/services/coordinator-session.ts", "src/services/coordinator-transcript.ts", "test/fixtures/claude-stream/claude", "e2e/fixtures/coordinator-session-script.json"]) {
       const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
-      expect(result.specs).toEqual(["coordinator-session.spec.ts", "coordinator-terminal.spec.ts"]);
+      expect(result.specs).toEqual(["coordinator-session.spec.ts", "coordinator-terminal.spec.ts", "project-coordinator.spec.ts"]);
       expect(result.fullSuite).toBe(false);
     }
   });
 
-  test("the tmux host, its tailer, the terminal bridge and the interactive stand-in resolve to coordinator-terminal.spec.ts only", () => {
+  test("the tmux host, its tailer, the terminal bridge and the interactive stand-in resolve to the two tmux specs only", () => {
     for (const path of ["src/services/coordinator-tmux.ts", "src/services/coordinator-transcript-tail.ts", "src/services/terminal-bridge.ts", "test/fixtures/claude-stream/interactive.ts"]) {
       const result = resolveAffectedSpecs([{ path }], ALL_SPECS);
-      expect(result.specs).toEqual(["coordinator-terminal.spec.ts"]);
+      expect(result.specs).toEqual(["coordinator-terminal.spec.ts", "project-coordinator.spec.ts"]);
       expect(result.fullSuite).toBe(false);
     }
   });
@@ -170,6 +171,7 @@ describe("resolveAffectedSpecs", () => {
       "new-task.spec.ts",
       "pipeline-editor.spec.ts",
       "pipelines.spec.ts",
+      "project-coordinator.spec.ts",
       "projects.spec.ts",
       "schedules.spec.ts",
       "settings.spec.ts",
@@ -227,6 +229,7 @@ describe("resolveAffectedSpecs", () => {
         "new-task.spec.ts",
         "pipeline-editor.spec.ts",
         "pipelines.spec.ts",
+        "project-coordinator.spec.ts",
         "projects.spec.ts",
         "schedules.spec.ts",
         "settings.spec.ts",
