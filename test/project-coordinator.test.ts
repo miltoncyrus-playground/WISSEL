@@ -113,7 +113,7 @@ function appWith(deps: Partial<CoordinatorSessionDeps>) {
   const call = async (method: string, path: string, f: (req: Request) => Response | Promise<Response> = app, token?: string) => {
     const r = await f(new Request(`http://x${path}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {} }));
     const text = await r.text();
-    return { status: r.status, body: (text.startsWith("{") ? JSON.parse(text) : {}) as { workstreamId?: string; row?: { state: string; host?: string }; startError?: string; error?: string } };
+    return { status: r.status, body: (text.startsWith("{") ? JSON.parse(text) : {}) as { workstreamId?: string; row?: { state: string; host?: string }; keepAlive?: unknown; startError?: string; error?: string } };
   };
   return { dir, board, app, call, workstreams: new WorkstreamStore(board.db) };
 }
@@ -136,6 +136,9 @@ describe("the routes", () => {
     expect(opened.body.startError).toBe(SIGN_IN_REQUIRED);
     const id = opened.body.workstreamId!;
     expect(opened.body.row).toMatchObject({ workstreamId: id, state: "stopped" });
+    // The pane shows why keep-alive leaves it down (§4.2).
+    expect(opened.body.keepAlive).toEqual({ wanted: true, failures: 0, skipped: { reason: "sign-in", text: SIGN_IN_REQUIRED } });
+    expect((await t.call("GET", "/projects/p1/coordinator")).body.keepAlive).toMatchObject({ wanted: true, skipped: { reason: "sign-in" } });
     expect(t.workstreams.get(id)).toMatchObject({ name: "WISSEL", projectHome: "p1", coordinator: { mode: "session", host: "tmux", wanted: true } });
     expect((await t.call("POST", "/projects/p1/coordinator/open")).body.workstreamId).toBe(id);
     expect(t.workstreams.list().filter((w) => w.projectHome === "p1")).toHaveLength(1);
@@ -146,6 +149,13 @@ describe("the routes", () => {
     expect((await t.call("GET", `/workstreams/${id}/session`)).status).toBe(200);
     const stopped = await t.call("POST", "/projects/p1/coordinator/stop");
     expect(stopped).toMatchObject({ status: 200, body: { workstreamId: id, row: { state: "stopped" } } });
+    expect(t.workstreams.get(id)?.coordinator?.wanted).toBe(false);
+    expect(stopped.body.keepAlive).toEqual({ wanted: false, failures: 0 });
+    // The workstream's own session Stop clears wanted too, so keep-alive
+    // doesn't undo it.
+    await t.call("POST", "/projects/p1/coordinator/open");
+    expect(t.workstreams.get(id)?.coordinator?.wanted).toBe(true);
+    expect((await t.call("POST", `/workstreams/${id}/session/stop`)).status).toBe(200);
     expect(t.workstreams.get(id)?.coordinator?.wanted).toBe(false);
     for (const [method, path] of [["GET", "/projects/nope/coordinator"], ["POST", "/projects/nope/coordinator/open"], ["POST", "/projects/nope/coordinator/stop"]] as const) {
       expect((await t.call(method, path)).status).toBe(404);

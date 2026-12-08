@@ -100,7 +100,29 @@ export const CONTEXT_REFRESH_SHARE = 0.7;
 export const DAILY_REFRESH_CRON = "0 4 * * *";
 /** How often the host checks the day's rollover and the daily fresh start
  *  (so the 04:00 fresh start comes within this of 04:00). */
-export const TICK_MS = 5 * 60 * 1000;
+export const TICK_MS = 60 * 1000;
+/** Keep-alive's waits after each crash or failed start of a wanted
+ *  session (docs/SDD-project-coordinator.md §4.2); the last repeats, so a
+ *  wanted session is never given up on. Checked on the tick. */
+export const KEEP_ALIVE_BACKOFF_MS = [1, 5, 30].map((m) => m * 60 * 1000);
+
+/** Why keep-alive leaves a wanted session down (§4.2): paused at the
+ *  cap, or a refused start. */
+export type KeepAliveSkip = "cards" | "sign-in" | "cap" | "harness" | "untrusted";
+
+/** A wanted session's keep-alive, for the pane (§4.2, §4.3). */
+export interface KeepAliveStatus {
+  wanted: boolean;
+  /** Why the tick doesn't start it now. */
+  skipped?: { reason: KeepAliveSkip; text: string };
+  /** Crashes and failed starts in a row since it was last live. */
+  failures: number;
+  /** After a crash: when keep-alive tries again. */
+  retryAt?: string;
+  lastError?: string;
+}
+
+const wantedOf = (ws: Workstream | undefined): boolean => ws?.coordinator?.wanted === true;
 
 /** The context window of the harness's model: 1M for a "[1m]" model. */
 export const contextWindowFor = (model?: string): number => (model && /\[1m\]/i.test(model) ? 1_000_000 : CONTEXT_WINDOW_TOKENS);
@@ -394,7 +416,9 @@ export async function claudeTrustsFolder(folder: string, env: Record<string, str
 
 export interface CoordinatorSessionDeps {
   store: CoordinatorSessionStore;
-  workstreams: { get(id: string): Workstream | undefined };
+  /** list: the workstreams keep-alive looks at on each tick (§4.2 of
+   *  docs/SDD-project-coordinator.md). Without it nothing is kept up. */
+  workstreams: { get(id: string): Workstream | undefined; list?(): Workstream[] };
   projects: () => Promise<Project[]>;
   board: Pick<Board, "list">;
   ownerTasks: { list(status?: "open"): OwnerTask[]; create(input: NewOwnerTask): Promise<{ ok: true; task: OwnerTask } | { ok: false; error: string }> };
@@ -429,6 +453,8 @@ export interface CoordinatorSessionDeps {
   /** Default EVENT_BATCH_MS. */
   batchMs?: number;
   backoffMs?: number[];
+  /** A wanted session's waits after a crash. Default KEEP_ALIVE_BACKOFF_MS. */
+  keepAliveBackoffMs?: number[];
   stopGraceMs?: number;
   /** Whether sign-in is on (§4.6). Default: WISSEL_AUTH=tokens in the
    *  server's env (signInOn). */
@@ -515,6 +541,10 @@ export class CoordinatorSessionHost {
   private tickTimer?: ReturnType<typeof setInterval>;
   /** Fresh starts under way, so one isn't begun twice. */
   private readonly refreshing = new Set<string>();
+  /** Keep-alive's state per wanted workstream (§4.2 of
+   *  docs/SDD-project-coordinator.md); gone once the session is live, or
+   *  stopped. retryAt is epoch ms. */
+  private readonly keepAlive = new Map<string, { failures: number; retryAt?: number; skipped?: KeepAliveStatus["skipped"]; lastError?: string }>();
   /** The tmux host, for a workstream whose coordinator.host is "tmux". */
   readonly tmux: TmuxSessionHost;
 
@@ -528,7 +558,14 @@ export class CoordinatorSessionHost {
       record: (id, entry) => this.record(id, entry),
       raiseOwnerTask: (task) => this.raiseOwnerTask(task),
       briefing: (ws) => this.briefing(ws),
-      refuseUntrusted: (ws, folder, harness) => this.refuseUntrusted(ws, folder, harness),
+      refuseUntrusted: async (ws, folder, harness) => {
+        // Claude refused at run time though the trust check passed: a
+        // wanted session backs off, so keep-alive doesn't loop on it.
+        const r = await this.refuseUntrusted(ws, folder, harness);
+        if (!r.ok && wantedOf(this.deps.workstreams.get(ws.id))) this.backOff(ws.id, r.error);
+        return r;
+      },
+      keepAliveCrash: (id, lastError) => this.keepAliveCrash(id, lastError),
       start: (id) => this.start(id),
       capReached: (id) => {
         const ws = this.deps.workstreams.get(id);
@@ -682,7 +719,8 @@ export class CoordinatorSessionHost {
     if (this.overCap(row, ws)) return { ok: false, error: `the coordinator session reached today's spend cap of $${this.capOf(ws).toFixed(2)}; decision cards run until UTC midnight` };
     if (ws && coordinatorHostOf(ws) === "tmux") {
       // Starting fresh: the new session takes the queue once it's live.
-      if (this.refreshing.has(workstreamId)) {
+      // Waiting on keep-alive's backoff: the restart takes it.
+      if (this.refreshing.has(workstreamId) || this.backingOff(workstreamId)) {
         this.tmux.enqueue(workstreamId, text);
         return { ok: true };
       }
@@ -699,7 +737,8 @@ export class CoordinatorSessionHost {
     // Exiting (idle): its exit handler starts it again for this input.
     // Waiting on a crash backoff: the retry takes the queue.
     // Starting fresh: the new process takes the queue after its briefing.
-    if (live || this.retryTimers.has(workstreamId) || this.refreshing.has(workstreamId)) return { ok: true };
+    // Waiting on keep-alive's backoff: the restart takes the queue.
+    if (live || this.retryTimers.has(workstreamId) || this.refreshing.has(workstreamId) || this.backingOff(workstreamId)) return { ok: true };
     return this.start(workstreamId);
   }
 
@@ -790,6 +829,7 @@ export class CoordinatorSessionHost {
   private async stopRunning(workstreamId: string): Promise<void> {
     this.clearRetry(workstreamId);
     this.crashes.delete(workstreamId);
+    this.keepAlive.delete(workstreamId);
     const live = this.live.get(workstreamId);
     if (live) {
       await this.endProcess(workstreamId, live, "stop");
@@ -840,9 +880,124 @@ export class CoordinatorSessionHost {
    * midnight, and a session briefed before the last 04:00 in its
    * workstream's timezone starts fresh (§4.1). A running session waits
    * for its turn to end; an idle one only forgets its session id, so its
-   * next input starts it fresh and nothing runs meanwhile.
+   * next input starts it fresh and nothing runs meanwhile. Then
+   * keep-alive (docs/SDD-project-coordinator.md §4.2): every wanted
+   * workstream with no live session is started (keepUp).
    */
   async tick(): Promise<void> {
+    await this.refreshTick();
+    for (const ws of this.deps.workstreams.list?.() ?? []) {
+      if (!wantedOf(ws)) continue;
+      try {
+        await this.keepUp(ws.id);
+      } catch (err) {
+        this.log(`coordinator session ${ws.name}: keep-alive failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /**
+   * Keep-alive for one wanted workstream (docs/SDD-project-coordinator.md
+   * §4.2): starts its session unless it is up. It skips one paused at the
+   * cap or whose start would be refused (decision cards, sign-in off, no
+   * harness, untrusted), saying why (keepAliveOf), and one waiting on its
+   * backoff after a crash. A failed start backs off as a crash does. The
+   * project's open and the tick call it; nothing here calls the model but
+   * the session's own turns.
+   */
+  async keepUp(workstreamId: string): Promise<StartOutcome> {
+    const ws = this.deps.workstreams.get(workstreamId);
+    if (!ws || !wantedOf(ws)) return { ok: false, error: "this coordinator isn't wanted: open it first" };
+    const k = this.keepAlive.get(workstreamId);
+    if (this.isUp(workstreamId, ws)) {
+      if (k?.skipped) k.skipped = undefined;
+      return { ok: true };
+    }
+    const refused = await this.refusal(ws);
+    if (refused) {
+      const was = k?.skipped?.reason;
+      this.keepAlive.set(workstreamId, { failures: k?.failures ?? 0, ...(k?.retryAt !== undefined ? { retryAt: k.retryAt } : {}), ...(k?.lastError ? { lastError: k.lastError } : {}), skipped: refused });
+      if (refused.reason === "sign-in" && this.row(workstreamId).lastError !== SIGN_IN_REQUIRED) this.setRow(workstreamId, { lastError: SIGN_IN_REQUIRED });
+      // The trust owner task, once per refusal (not every tick).
+      const harness = this.harnessFor();
+      if (refused.reason === "untrusted" && was !== "untrusted" && harness) await this.refuseUntrusted(ws, this.folderOf(workstreamId), harness);
+      return { ok: false, error: refused.text };
+    }
+    if (k?.skipped) k.skipped = undefined;
+    if (k?.retryAt !== undefined && this.clock().getTime() < k.retryAt) return { ok: true };
+    const r = await this.start(workstreamId);
+    if (!r.ok) this.backOff(workstreamId, r.error);
+    return r;
+  }
+
+  /** A wanted workstream's keep-alive, for the pane. */
+  keepAliveOf(workstreamId: string): KeepAliveStatus {
+    const k = this.keepAlive.get(workstreamId);
+    return {
+      wanted: wantedOf(this.deps.workstreams.get(workstreamId)),
+      failures: k?.failures ?? 0,
+      ...(k?.skipped ? { skipped: k.skipped } : {}),
+      ...(k?.retryAt !== undefined && k.retryAt > this.clock().getTime() ? { retryAt: new Date(k.retryAt).toISOString() } : {}),
+      ...(k?.lastError ? { lastError: k.lastError } : {}),
+    };
+  }
+
+  /** The session is up, or on its way: running, starting, starting fresh,
+   *  on a crash retry, or (stream host) idle, which resumes on its next
+   *  input and costs nothing meanwhile. */
+  private isUp(workstreamId: string, ws: Workstream): boolean {
+    if (this.isRunning(workstreamId) || this.starting.has(workstreamId) || this.refreshing.has(workstreamId) || this.retryTimers.has(workstreamId) || this.tmux.retrying(workstreamId)) return true;
+    return coordinatorHostOf(ws) === "stream" && this.row(workstreamId).state === "idle";
+  }
+
+  /** Waiting on keep-alive's backoff, with nothing running. */
+  private backingOff(workstreamId: string): boolean {
+    const at = this.keepAlive.get(workstreamId)?.retryAt;
+    return at !== undefined && this.clock().getTime() < at && !this.isRunning(workstreamId);
+  }
+
+  /** Why a start would be refused now, checked without side effects, in
+   *  doStart's order; undefined when none. */
+  private async refusal(ws: Workstream): Promise<KeepAliveStatus["skipped"]> {
+    if (coordinatorModeOf(ws) !== "session") return { reason: "cards", text: "the workstream is set to decision cards" };
+    if (!(this.deps.signIn ?? (() => signInOn()))()) return { reason: "sign-in", text: SIGN_IN_REQUIRED };
+    const row = this.row(ws.id);
+    if (this.overCap(row, ws)) return { reason: "cap", text: `paused until tomorrow: today's spend $${row.spendTodayUsd.toFixed(2)} reached the cap of $${this.capOf(ws).toFixed(2)}` };
+    const harness = this.harnessFor();
+    if (!harness) return { reason: "harness", text: "no enabled claude-cli harness to run the coordinator session on" };
+    const folder = this.folderOf(ws.id);
+    const trusted = await (this.deps.isTrusted ?? ((f, h) => claudeTrustsFolder(f, h.env, this.deps.homeDir)))(folder, harness);
+    if (!trusted) return { reason: "untrusted", text: `claude doesn't trust the coordinator workspace ${folder} on the ${harness.id} account` };
+    return undefined;
+  }
+
+  /** One more crash or failed start of a wanted session: the next try
+   *  waits 1, 5, then 30 minutes (the last repeats). */
+  private backOff(workstreamId: string, error: string): number {
+    const k = this.keepAlive.get(workstreamId) ?? { failures: 0 };
+    const waits = this.deps.keepAliveBackoffMs ?? KEEP_ALIVE_BACKOFF_MS;
+    k.failures += 1;
+    const wait = waits.length ? waits[Math.min(k.failures, waits.length) - 1]! : 0;
+    k.retryAt = this.clock().getTime() + wait;
+    k.lastError = error;
+    this.keepAlive.set(workstreamId, k);
+    this.log(`coordinator session ${workstreamId}: keep-alive tries again in ${Math.round(wait / 1000)}s (${k.failures} in a row): ${error}`);
+    return wait;
+  }
+
+  /** A crash, from either host. A wanted session isn't retried on the
+   *  hosts' own backoff, nor ever `failed`: keep-alive restarts it on the
+   *  tick after its wait. Returns whether it was taken here. */
+  private keepAliveCrash(workstreamId: string, lastError: string): boolean {
+    if (!wantedOf(this.deps.workstreams.get(workstreamId))) return false;
+    this.crashes.delete(workstreamId);
+    this.backOff(workstreamId, lastError);
+    this.setRow(workstreamId, { state: "starting", lastError, busy: false });
+    return true;
+  }
+
+  /** The 04:00 fresh start and the spend rollover (tick's first part). */
+  private async refreshTick(): Promise<void> {
     const now = this.clock();
     for (const stored of this.deps.store.list()) {
       const id = stored.workstreamId;
@@ -916,6 +1071,8 @@ export class CoordinatorSessionHost {
   private setRow(workstreamId: string, patch: Partial<Omit<CoordinatorSessionRow, "workstreamId">>): CoordinatorSessionRow {
     const prev = this.deps.store.get(workstreamId);
     const row = this.deps.store.update(workstreamId, patch);
+    // Live again: keep-alive's backoff starts over at its first wait.
+    if (row.state === "live") this.keepAlive.delete(workstreamId);
     // A new state is a line in the chat. Any change to the row (spend and
     // context after each turn, the Remote Control link) goes to the window,
     // whose header reads them from these events.
@@ -1219,11 +1376,17 @@ export class CoordinatorSessionHost {
 
     const text = `${live.errorText}\n${live.stderrTail}`;
     if (harnessLimitOf({ ok: false, summary: text }) === "untrusted-workspace") {
-      await this.refuseUntrusted(ws, join(this.deps.homeDir ?? homedir(), ".wissel", "coordinator", workstreamId), harness);
+      const r = await this.refuseUntrusted(ws, join(this.deps.homeDir ?? homedir(), ".wissel", "coordinator", workstreamId), harness);
+      if (!r.ok && wantedOf(this.deps.workstreams.get(workstreamId))) this.backOff(workstreamId, r.error);
       return;
     }
     const detail = spawnError ?? (live.errorText || live.stderrTail.trim().split("\n").pop() || "no output");
     const lastError = `claude exited ${code}: ${detail}`.slice(0, 1000);
+    // A wanted session: keep-alive restarts it, after its backoff.
+    if (this.keepAliveCrash(workstreamId, lastError)) {
+      this.log(`coordinator session ${ws.name}: crashed; keep-alive restarts it: ${lastError}`);
+      return;
+    }
     const crashes = (this.crashes.get(workstreamId) ?? 0) + 1;
     this.crashes.set(workstreamId, crashes);
     const backoff = this.deps.backoffMs ?? CRASH_BACKOFF_MS;
