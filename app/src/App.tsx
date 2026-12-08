@@ -14,6 +14,7 @@ import { FeedScreen } from "./screens/FeedScreen";
 import { ListenScreen } from "./screens/ListenScreen";
 import { YouScreen } from "./screens/YouScreen";
 import { CoordinatorScreen } from "./screens/CoordinatorScreen";
+import { ProjectCoordinatorScreen } from "./screens/ProjectCoordinatorPane";
 import { AgentsContext, useAgentsLoader } from "./useAgents";
 import { ProjectsContext, useProjectsLoader } from "./useProjects";
 import { useAsk } from "./useAsk";
@@ -102,7 +103,7 @@ export function App() {
   } else if (route.screen === "listen") {
     screen = <ListenScreen now={now} />;
   } else if (route.screen === "coordinator") {
-    screen = <CoordinatorScreen workstreamId={route.workstreamId} />;
+    screen = route.projectId ? <ProjectCoordinatorScreen key={route.projectId} projectId={route.projectId} /> : <CoordinatorScreen workstreamId={route.workstreamId} />;
   } else if (route.screen === "ask") {
     screen = <AskScreen ask={ask} tasks={data.tasks} tasksLoaded={data.loaded} pipelines={data.pipelines} now={now} />;
   } else {
