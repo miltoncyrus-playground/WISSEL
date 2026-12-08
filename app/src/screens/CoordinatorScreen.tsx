@@ -519,80 +519,13 @@ export function WorkstreamWindow({ data, tab, projectName, actions, status, sess
             {messageBox}
           </>
         )}
-        {shown === "decisions" && (
-          <ul className="ws-decisions" aria-label="Decisions">
-            {data.decisions.length === 0 ? <li className="empty">No decisions yet.</li> : null}
-            {data.decisions.map((d) => (
-              <li key={d.id} className="ws-decision">
-                <span className="ws-decision-text">{d.text}</span>
-                <span className="ws-decision-meta">
-                  {" "}
-                  ({d.status === "flipped" ? "flipped" : `by ${d.by}`}; alternative: {d.alternative})
-                </span>
-                <button type="button" onClick={() => actions.onFlip(d.id)} aria-label={`Flip: ${d.text}`}>
-                  Flip
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {shown === "log" && (
-          <>
-            <h2>Channel</h2>
-            <ul className="ws-channel" aria-label="Channel">
-              {data.channel.length === 0 ? <li className="empty">Nothing posted.</li> : null}
-              {data.channel.map((r) => (
-                <li key={r.id}>
-                  {r.message.kind}: {r.message.text} · {r.status}
-                </li>
-              ))}
-            </ul>
-            <h2>Gate</h2>
-            <ul className="ws-gate" aria-label="Gate log">
-              {data.gateLog.map((r) => (
-                <li key={r.id}>
-                  {r.action.kind}
-                  {r.action.message ? ` (${r.action.message})` : ""}: {r.verdict}
-                  {r.mode === "shadow" ? " (shadow)" : ""} · {r.rule}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
+        {shown === "decisions" && <DecisionsList decisions={data.decisions} onFlip={actions.onFlip} />}
+        {shown === "log" && <LogPanel data={data} />}
         {shown === "settings" && (
           <>
-            <h2>Roles</h2>
-            <ul className="ws-role-settings">
-              {ws.projects.map((p) => (
-                <li key={p.projectId}>
-                  <label>
-                    {projectName(p.projectId)}{" "}
-                    <select aria-label={`Role of ${projectName(p.projectId)}`} value={p.role} onChange={(e) => actions.onRole(p.projectId, e.target.value)}>
-                      {ROLES.map((r) => (
-                        <option key={r} value={r}>
-                          {r}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </li>
-              ))}
-            </ul>
-            <h2>Duties</h2>
-            <ul className="ws-duties">
-              {data.duties.map((d) => (
-                <li key={d.duty}>
-                  {d.duty}: {d.owner === "wissel" ? "Wissel" : "external coordinator"}{" "}
-                  <button type="button" onClick={() => actions.onDuty(d.duty, d.owner === "wissel" ? "external" : "wissel")}>
-                    Hand to {d.owner === "wissel" ? "the external coordinator" : "Wissel"}
-                  </button>
-                </li>
-              ))}
-            </ul>
-            <h2>Shadow</h2>
-            <button type="button" onClick={() => actions.onShadow(!data.shadow)}>
-              {data.shadow ? "Turn Shadow off" : "Turn Shadow on"}
-            </button>
+            <RoleSettings ws={ws} projectName={projectName} onRole={actions.onRole} />
+            <DutySettings data={data} onDuty={actions.onDuty} />
+            <ShadowSetting data={data} onShadow={actions.onShadow} />
           </>
         )}
       </div>
@@ -600,19 +533,136 @@ export function WorkstreamWindow({ data, tab, projectName, actions, status, sess
   );
 }
 
-/** The screen: the list, or one workstream's window with its confirm
- *  dialog. */
-export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
-  const projects = useProjects();
-  const [list, setList] = useState<Workstream[] | undefined>();
-  const [data, setData] = useState<WindowData | undefined>();
-  const [tab, setTab] = useState<WindowTab>("conversation");
-  const [error, setError] = useState<string | undefined>();
-  const [confirm, setConfirm] = useState<{ message: string; send: () => Promise<WriteResult> } | undefined>();
-  const [status, setStatus] = useState<string | undefined>();
+/** Each Decision with Flip. */
+export function DecisionsList({ decisions, onFlip }: { decisions: WindowData["decisions"]; onFlip: (decisionId: string) => void }) {
+  return (
+    <ul className="ws-decisions" aria-label="Decisions">
+      {decisions.length === 0 ? <li className="empty">No decisions yet.</li> : null}
+      {decisions.map((d) => (
+        <li key={d.id} className="ws-decision">
+          <span className="ws-decision-text">{d.text}</span>
+          <span className="ws-decision-meta">
+            {" "}
+            ({d.status === "flipped" ? "flipped" : `by ${d.by}`}; alternative: {d.alternative})
+          </span>
+          <button type="button" onClick={() => onFlip(d.id)} aria-label={`Flip: ${d.text}`}>
+            Flip
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The channel outbox and the gate's decisions. */
+export function LogPanel({ data }: { data: WindowData }) {
+  return (
+    <>
+      <h2>Channel</h2>
+      <ul className="ws-channel" aria-label="Channel">
+        {data.channel.length === 0 ? <li className="empty">Nothing posted.</li> : null}
+        {data.channel.map((r) => (
+          <li key={r.id}>
+            {r.message.kind}: {r.message.text} · {r.status}
+          </li>
+        ))}
+      </ul>
+      <h2>Gate</h2>
+      <ul className="ws-gate" aria-label="Gate log">
+        {data.gateLog.map((r) => (
+          <li key={r.id}>
+            {r.action.kind}
+            {r.action.message ? ` (${r.action.message})` : ""}: {r.verdict}
+            {r.mode === "shadow" ? " (shadow)" : ""} · {r.rule}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** Each project's role, as a select. */
+export function RoleSettings({ ws, projectName, onRole }: { ws: Workstream; projectName: (id: string) => string; onRole: (projectId: string, role: string) => void }) {
+  return (
+    <>
+      <h2>Roles</h2>
+      <ul className="ws-role-settings">
+        {ws.projects.map((p) => (
+          <li key={p.projectId}>
+            <label>
+              {projectName(p.projectId)}{" "}
+              <select aria-label={`Role of ${projectName(p.projectId)}`} value={p.role} onChange={(e) => onRole(p.projectId, e.target.value)}>
+                {ROLES.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** Who holds each duty, with the hand-over button. */
+export function DutySettings({ data, onDuty }: { data: WindowData; onDuty: (duty: string, owner: "external" | "wissel") => void }) {
+  return (
+    <>
+      <h2>Duties</h2>
+      <ul className="ws-duties">
+        {data.duties.map((d) => (
+          <li key={d.duty}>
+            {d.duty}: {d.owner === "wissel" ? "Wissel" : "external coordinator"}{" "}
+            <button type="button" onClick={() => onDuty(d.duty, d.owner === "wissel" ? "external" : "wissel")}>
+              Hand to {d.owner === "wissel" ? "the external coordinator" : "Wissel"}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** Shadow on or off. */
+export function ShadowSetting({ data, onShadow }: { data: WindowData; onShadow: (on: boolean) => void }) {
+  return (
+    <>
+      <h2>Shadow</h2>
+      <button type="button" onClick={() => onShadow(!data.shadow)}>
+        {data.shadow ? "Turn Shadow off" : "Turn Shadow on"}
+      </button>
+    </>
+  );
+}
+
+/** The server's confirm step for a change: its own words, then Confirm
+ *  sends the confirmed write. */
+export function ConfirmDialog({ message, onConfirm, onCancel }: { message: string; onConfirm: () => void; onCancel: () => void }) {
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Confirm the change" className="ws-confirm">
+      <p>{message}</p>
+      <button type="button" onClick={onConfirm}>
+        Confirm
+      </button>
+      <button type="button" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A workstream's coordinator session (docs/SDD-coordinator-session.md
+ * §4.4): the row and the last entries, then the stream from the last seq,
+ * so the chat follows as entries land. A board without a session host has
+ * no session. `refreshJudgment` asks the server again for the row and
+ * which judgment runs.
+ */
+export function useCoordinatorSession(workstreamId: string | undefined) {
   const [session, setSession] = useState<SessionData | undefined>();
 
-  /** Which judgment runs, and the row, as the server has them now. */
   const refreshJudgment = useCallback((id: string) => {
     fetchSession(id).then(
       (s) => {
@@ -622,18 +672,6 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
     );
   }, []);
 
-  const load = useCallback(() => {
-    if (!workstreamId) {
-      fetchWorkstreams().then(setList, (e: unknown) => setError(String(e)));
-      return;
-    }
-    fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
-  }, [workstreamId]);
-  useEffect(load, [load]);
-
-  // The session (docs/SDD-coordinator-session.md §4.4): the row and the
-  // last entries, then the stream from the last seq, so the chat follows
-  // as entries land. A board without a session host has no session.
   useEffect(() => {
     setSession(undefined);
     if (!workstreamId) return;
@@ -661,6 +699,30 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
       stop?.();
     };
   }, [workstreamId, refreshJudgment]);
+
+  return { session, setSession, refreshJudgment };
+}
+
+/** The screen: the list, or one workstream's window with its confirm
+ *  dialog. */
+export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
+  const projects = useProjects();
+  const [list, setList] = useState<Workstream[] | undefined>();
+  const [data, setData] = useState<WindowData | undefined>();
+  const [tab, setTab] = useState<WindowTab>("conversation");
+  const [error, setError] = useState<string | undefined>();
+  const [confirm, setConfirm] = useState<{ message: string; send: () => Promise<WriteResult> } | undefined>();
+  const [status, setStatus] = useState<string | undefined>();
+  const { session, setSession, refreshJudgment } = useCoordinatorSession(workstreamId);
+
+  const load = useCallback(() => {
+    if (!workstreamId) {
+      fetchWorkstreams().then(setList, (e: unknown) => setError(String(e)));
+      return;
+    }
+    fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
+  }, [workstreamId]);
+  useEffect(load, [load]);
 
   const control = async (what: "stop" | "restart") => {
     if (!workstreamId) return;
@@ -747,22 +809,15 @@ export function CoordinatorScreen({ workstreamId }: { workstreamId?: string }) {
         </p>
       ) : null}
       {confirm ? (
-        <div role="dialog" aria-modal="true" aria-label="Confirm the change" className="ws-confirm">
-          <p>{confirm.message}</p>
-          <button
-            type="button"
-            onClick={() => {
-              const send = confirm.send;
-              setConfirm(undefined);
-              void write(send);
-            }}
-          >
-            Confirm
-          </button>
-          <button type="button" onClick={() => setConfirm(undefined)}>
-            Cancel
-          </button>
-        </div>
+        <ConfirmDialog
+          message={confirm.message}
+          onConfirm={() => {
+            const send = confirm.send;
+            setConfirm(undefined);
+            void write(send);
+          }}
+          onCancel={() => setConfirm(undefined)}
+        />
       ) : null}
     </>
   );
