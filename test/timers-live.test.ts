@@ -305,11 +305,12 @@ describe("createApp's fixed options and start-up env still win", () => {
     const settings = new InstanceSettings(board.db, {});
     expect(settings.set("prWatch", false, "u-owner").ok).toBe(true);
     createApp(board, await Registry.load(), undefined, { instanceSettings: settings, backgroundTimers: true });
-    // The PR watcher is off; the executor's flush and the digests (60 s each) arm.
-    expect(live(60_000)).toBe(2);
+    // The PR watcher is off; the executor's flush, the digests and the
+    // coordinator session's clock (its UTC rollover, 04:00 fresh start and
+    // keep-alive) arm, 60 s each.
+    expect(COORDINATOR_TICK_MS).toBe(60_000);
+    expect(live(60_000)).toBe(3);
     expect(live(15 * 60_000)).toBe(1);
-    // The coordinator session's clock (its UTC rollover and 04:00 fresh start).
-    expect(live(COORDINATOR_TICK_MS)).toBe(1);
     expect(diff(() => settings.set("channelIntervalMs", 120_000, "u-owner"))).toEqual({ armed: [120_000], cleared: [15 * 60_000] });
     expect(diff(() => settings.set("prWatch", true, "u-owner"))).toEqual({ armed: [60_000], cleared: [] });
   });

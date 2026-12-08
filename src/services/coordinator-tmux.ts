@@ -18,7 +18,9 @@
 // - A dead pane (the pane-died hook, plus a poll of #{pane_dead}) is a
 //   crash: the same 1, 5, 15 minute backoff as the stream host, then
 //   `failed` with an owner task. A restart runs `claude --resume` in a
-//   fresh pane.
+//   fresh pane. A wanted session (a project's coordinator) is handed to
+//   keep-alive instead (ctx.keepAliveCrash): 1, 5, then 30 minutes, never
+//   `failed` (docs/SDD-project-coordinator.md §4.2).
 // - Board start: reconnect() adopts every session has-session finds.
 // - Board shutdown leaves the sessions running. Stop sends /exit, waits,
 //   then kill-session.
@@ -444,6 +446,9 @@ export interface TmuxHostContext {
   raiseOwnerTask(task: NewOwnerTask): Promise<void>;
   briefing(ws: Workstream): Promise<string>;
   refuseUntrusted(ws: Workstream, folder: string, harness: Harness): Promise<StartOutcome>;
+  /** A crash of a wanted session: keep-alive takes it (true), and this
+   *  host neither retries nor fails it. */
+  keepAliveCrash?(workstreamId: string, lastError: string): boolean;
   /** CoordinatorSessionHost.start: every check again, then launch(). */
   start(workstreamId: string): Promise<StartOutcome>;
   /** Today's spend has reached the workstream's cap (§4.6 of the session SDD). */
@@ -854,6 +859,13 @@ export class TmuxSessionHost {
     }
     const lastLine = paneText.split("\n").map((l) => l.trim()).filter((l) => l && !/^Pane is dead/i.test(l)).pop();
     const lastError = `claude exited ${status ?? "(session gone)"}: ${lastLine ?? "no output"}`.slice(0, 1000);
+    // A wanted session (docs/SDD-project-coordinator.md §4.2): keep-alive
+    // restarts it on the tick, after its own backoff.
+    if (this.ctx.keepAliveCrash?.(workstreamId, lastError)) {
+      this.crashes.delete(workstreamId);
+      this.ctx.log(`coordinator session ${ws.name}: crashed; keep-alive restarts it: ${lastError}`);
+      return;
+    }
     const crashes = (this.crashes.get(workstreamId) ?? 0) + 1;
     this.crashes.set(workstreamId, crashes);
     const backoff = this.ctx.deps.backoffMs ?? CRASH_BACKOFF_MS;
