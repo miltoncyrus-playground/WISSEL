@@ -47,6 +47,8 @@ export interface OwnerTaskInfo {
   status: "open" | "done" | "dismissed";
   check?: string[];
   lastCheck?: { ok: boolean; output: string };
+  createdAt?: string;
+  closedAt?: string;
 }
 
 export interface InboxEventInfo {
@@ -487,6 +489,179 @@ export function paneProblem(ws: Workstream | undefined, row: SessionRow | undefi
   if (row.state === "failed") return row.lastError ?? "The session failed.";
   if (row.state === "stopped" && row.lastError && ws?.coordinator?.wanted) return row.lastError;
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Actions in the chat (docs/SDD-project-coordinator.md §4.4): planned
+// cards, owner tasks and gate questions, and cards that need the owner,
+// each a chat item at the time it happened, with its buttons until it is
+// done and its outcome after.
+
+/** A board card as GET /tasks gives it, with only what the chat reads. */
+export interface CardInfo {
+  id: string;
+  key?: string;
+  title: string;
+  status: string;
+  workstreamId?: string;
+  archivedAt?: string;
+  needsYou?: { kind: string; line: string; why?: string; action: { label: string; href: string; method: "GET" | "POST" } };
+}
+
+export type ChatAction =
+  | { kind: "planned"; id: string; at: string; key?: string; title: string; startsAt?: string; outcome?: string }
+  | { kind: "owner-task"; id: string; at: string; title: string; firstLine: string; choices?: string[]; outcome?: string }
+  | { kind: "needs-owner"; id: string; at: string; key?: string; title: string; line: string; close?: string; run?: string; outcome?: string };
+
+/** What a button on a chat item asks for. */
+export type ChatActionVerb = "start" | "hold" | "done" | "dismiss" | "choose" | "close" | "run";
+
+/** One item's key, for outcomes the owner gave in this view. */
+export const chatActionKey = (a: Pick<ChatAction, "kind" | "id">) => `${a.kind}:${a.id}`;
+
+/** What an item says once the owner pressed one of its buttons. */
+export function chatActionOutcome(verb: ChatActionVerb, choice?: string): string {
+  switch (verb) {
+    case "start":
+      return "Started by you";
+    case "hold":
+      return "Held";
+    case "done":
+      return "Done";
+    case "dismiss":
+      return "Dismissed";
+    case "choose":
+      return `You chose: ${choice ?? ""}`;
+    case "close":
+      return "Closed by you";
+    case "run":
+      return "Run by you";
+  }
+}
+
+/** The why of a question the coordinator asked (ask_owner in
+ *  src/mcp/wissel-coordinator.ts), and its options as steps. */
+const QUESTION = /^The coordinator of (.*) asks: /;
+const OPTION = /^Option \d+: (.*)$/s;
+
+const firstLineOf = (text: string) => text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+
+/**
+ * The workstream's chat actions. Planned cards come from its plans; owner
+ * tasks are the open ones, and those closed since `since` (the oldest
+ * chat entry), but a question only when this workstream asked it; a card
+ * needs the owner when it is the workstream's and the board gives it a
+ * needs-you line (owner tasks' own cards aside). `outcomes` are what the
+ * owner pressed in this view, by chatActionKey; `kept` are items done here
+ * that the server no longer lists (a started plan), so they stay in the
+ * chat with their outcome.
+ *
+ * Board cards carry no time of their own, so a planned card or a card that
+ * needs the owner sits at `seen[key]`, when the pane first saw it, else
+ * `now`. An owner task sits at its createdAt.
+ */
+export function chatActions(input: {
+  ws: Workstream;
+  plans: PlannedInfo[];
+  ownerTasks: OwnerTaskInfo[];
+  cards: CardInfo[];
+  since?: string;
+  outcomes?: Record<string, string>;
+  kept?: ChatAction[];
+  seen?: Record<string, string>;
+  now?: string;
+}): ChatAction[] {
+  const { ws, since } = input;
+  const outcomes = input.outcomes ?? {};
+  const seenAt = (kind: ChatAction["kind"], id: string) => input.seen?.[chatActionKey({ kind, id })] ?? input.now ?? "";
+  const out: ChatAction[] = [];
+  for (const p of input.plans) {
+    const a: ChatAction = { kind: "planned", id: p.id, at: seenAt("planned", p.id),...(p.key ? { key: p.key } : {}), title: p.title, ...(p.startsAt ? { startsAt: p.startsAt } : {}) };
+    const outcome = outcomes[chatActionKey(a)] ?? (p.held ? "Held" : undefined);
+    out.push(outcome ? { ...a, outcome } : a);
+  }
+  for (const t of input.ownerTasks) {
+    if (t.status !== "open" && !(since && t.closedAt && t.closedAt >= since)) continue;
+    const asked = QUESTION.exec(t.why);
+    if (asked && asked[1] !== ws.name) continue;
+    const options = t.steps.map((s) => OPTION.exec(s)?.[1]);
+    const choices = asked && options.length > 0 && options.every((o): o is string => o !== undefined) ? options : undefined;
+    const lean = asked ? t.why.split("\n").find((l) => l.startsWith("It leans to: ")) : undefined;
+    const a: ChatAction = { kind: "owner-task", id: t.id, at: t.createdAt ?? seenAt("owner-task", t.id), title: t.title, firstLine: lean ?? firstLineOf(t.why), ...(choices ? { choices } : {}) };
+    const outcome = outcomes[chatActionKey(a)] ?? (t.status === "done" ? "Done" : t.status === "dismissed" ? "Dismissed" : undefined);
+    out.push(outcome ? { ...a, outcome } : a);
+  }
+  for (const c of input.cards) {
+    const ny = c.needsYou;
+    if (c.workstreamId !== ws.id || c.archivedAt || !ny || ny.kind === "owner-task") continue;
+    const post = ny.action.method === "POST" ? ny.action.href : undefined;
+    const a: ChatAction = {
+      kind: "needs-owner",
+      id: c.id,
+      at: seenAt("needs-owner", c.id),
+      ...(c.key ? { key: c.key } : {}),
+      title: c.title,
+      line: ny.line,
+      ...(post?.endsWith("/close") ? { close: post } : {}),
+      ...(post?.endsWith("/run") ? { run: post } : {}),
+    };
+    const outcome = outcomes[chatActionKey(a)];
+    out.push(outcome ? { ...a, outcome } : a);
+  }
+  const listed = new Set(out.map(chatActionKey));
+  for (const k of input.kept ?? []) if (!listed.has(chatActionKey(k))) out.push(k);
+  return out;
+}
+
+/** At most this many first-seen times are kept per workstream. */
+export const SEEN_LIMIT = 500;
+type SeenStore = Pick<Storage, "getItem" | "setItem">;
+const seenKey = (workstreamId: string) => `wissel.coordinator.seen.${workstreamId}`;
+const browserStore = (): SeenStore | undefined => (typeof localStorage === "undefined" ? undefined : localStorage);
+
+/** When this browser first saw each chat action, by chatActionKey. */
+export function readSeen(workstreamId: string, store: SeenStore | undefined = browserStore()): Record<string, string> {
+  try {
+    const v = JSON.parse(store?.getItem(seenKey(workstreamId)) ?? "{}") as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** `seen` with `now` for every action it lacks, the newest SEEN_LIMIT
+ *  kept; undefined when nothing was new. */
+export function withSeen(seen: Record<string, string>, actions: ChatAction[], now: string): Record<string, string> | undefined {
+  const fresh = actions.map(chatActionKey).filter((k) => !(k in seen));
+  if (fresh.length === 0) return undefined;
+  const all = Object.entries({ ...seen, ...Object.fromEntries(fresh.map((k) => [k, now])) });
+  return Object.fromEntries(all.sort((a, b) => (a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : 0)).slice(0, SEEN_LIMIT));
+}
+
+export function writeSeen(workstreamId: string, seen: Record<string, string>, store: SeenStore | undefined = browserStore()): void {
+  try {
+    store?.setItem(seenKey(workstreamId), JSON.stringify(seen));
+  } catch {
+    // full or blocked: the times just aren't kept
+  }
+}
+
+/** One row of the pane's chat: a transcript item or a chat action. */
+export type PaneChatRow = { kind: "chat"; item: ChatItem } | { kind: "action"; action: ChatAction };
+
+/** The transcript's items and the chat actions, in time order; on the
+ *  same time the transcript's come first. */
+export function paneChat(items: ChatItem[], actions: ChatAction[]): PaneChatRow[] {
+  const rows: PaneChatRow[] = [...items.map((item) => ({ kind: "chat" as const, item })), ...actions.map((action) => ({ kind: "action" as const, action }))];
+  const at = (r: PaneChatRow) => (r.kind === "chat" ? r.item.at : r.action.at);
+  return rows.sort((a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0));
+}
+
+/** What the chat actions read besides the window's plans: every owner
+ *  task (closed ones show their outcome) and the board's live cards. */
+export async function fetchChatActionData(): Promise<{ ownerTasks: OwnerTaskInfo[]; cards: CardInfo[] }> {
+  const [ownerTasks, cards] = await Promise.all([get<OwnerTaskInfo[]>("/owner-tasks").catch(() => []), get<CardInfo[]>("/tasks?live=1").catch(() => [])]);
+  return { ownerTasks, cards };
 }
 
 /** A line for one inbox event, in plain words. */
