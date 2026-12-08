@@ -24,7 +24,9 @@ export interface Workstream {
   quietHours?: { start: string; end: string; timezone: string };
   digests?: { cron: string; timezone: string }[];
   /** docs/SDD-coordinator-session.md §3: how judgment runs. Unset is cards. */
-  coordinator?: { mode: CoordinatorMode; dailySpendUsd?: number; host?: SessionHost };
+  coordinator?: { mode: CoordinatorMode; dailySpendUsd?: number; host?: SessionHost; wanted?: boolean };
+  /** docs/SDD-project-coordinator.md §3: set on a project's own coordinator. */
+  projectHome?: string;
 }
 
 export interface Decision {
@@ -390,6 +392,80 @@ export function sessionUsage(row: SessionRow, capUsd: number): string {
   if (row.contextTokens === undefined) return spend;
   const pct = Math.round((row.contextTokens / CONTEXT_WINDOW_TOKENS) * 100);
   return `${spend} · context ${Math.round(row.contextTokens / 1000)}k of ${CONTEXT_WINDOW_TOKENS / 1000}k (${pct}%)`;
+}
+
+// ---------------------------------------------------------------------------
+// A project's own coordinator (docs/SDD-project-coordinator.md §4.3, §5).
+
+/** POST /projects/:id/coordinator/open's answer: the project's workstream,
+ *  its session row, and why the start was refused when it was. */
+export interface OpenedCoordinator {
+  workstreamId: string;
+  row?: SessionRow;
+  startError?: string;
+}
+
+/** Makes the project's coordinator if needed, sets `wanted` and starts its
+ *  session when it isn't up. */
+export const openProjectCoordinator = (projectId: string) => post(`/projects/${encodeURIComponent(projectId)}/coordinator/open`);
+
+/** Clears `wanted` and stops the session. */
+export const stopProjectCoordinator = (projectId: string) => post(`/projects/${encodeURIComponent(projectId)}/coordinator/stop`);
+
+/** PATCH /workstreams/:id {coordinator: {dailySpendUsd}}: the daily cap. */
+export const setDailyCap = (id: string, dailySpendUsd: number) => post(`/workstreams/${encodeURIComponent(id)}`, { coordinator: { dailySpendUsd } }, "PATCH");
+
+/** What a project may do without its role: the decider and the lists. */
+export interface PolicyLists {
+  decider?: string;
+  decideAlone: string[];
+  mustAsk: string[];
+  never: string[];
+}
+
+/** PATCH /workstreams/:id {projects} with one project's lists and decider
+ *  changed, the rest as they are. The server asks to confirm first; send
+ *  again with `confirm` to apply. */
+export function setPolicyLists(ws: Workstream, projectId: string, lists: PolicyLists, confirm = false): Promise<WriteResult> {
+  const projects = ws.projects.map((p) => {
+    if (p.projectId !== projectId) return p;
+    return { projectId: p.projectId, role: p.role, decideAlone: lists.decideAlone, mustAsk: lists.mustAsk, never: lists.never, ...(lists.decider ? { decider: lists.decider } : {}) };
+  });
+  return post(`/workstreams/${encodeURIComponent(ws.id)}`, { projects, ...(confirm ? { confirm: true } : {}) }, "PATCH");
+}
+
+/** A comma- or line-separated list, trimmed, without blanks. */
+export const splitList = (text: string) =>
+  text
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+/** Whether the session takes a message now; otherwise it waits in the inbox. */
+export const sessionUp = (row: SessionRow | undefined) => row?.state === "live" || row?.state === "idle";
+
+/** The title line's dot: ● live, ◐ starting or paused at the cap, ○ stopped. */
+export type PaneDot = "live" | "starting" | "paused" | "stopped";
+
+/** The title line's status (§4.3): the dot and its word. `today` is the
+ *  UTC day (YYYY-MM-DD); a session stopped by the cap today is paused. */
+export function paneStatus(row: SessionRow | undefined, today: string): { dot: PaneDot; word: string } {
+  if (row && row.state === "stopped" && row.capDay === today) return { dot: "paused", word: "paused until tomorrow: spend cap" };
+  if (row?.state === "live" || row?.state === "idle") return { dot: "live", word: "live" };
+  if (row?.state === "starting") return { dot: "starting", word: "starting" };
+  return { dot: "stopped", word: "stopped" };
+}
+
+/** The one problem line under the title (§4.3), or none: a refused start,
+ *  a failed session, or one that stopped with an error while wanted (a
+ *  crash, waiting for its backoff). The cap is in the status word, and a
+ *  session stopped from ⋯ Stop has no problem. */
+export function paneProblem(ws: Workstream | undefined, row: SessionRow | undefined, startError: string | undefined, today: string): string | undefined {
+  if (startError) return startError;
+  if (!row || paneStatus(row, today).dot === "paused") return undefined;
+  if (row.state === "failed") return row.lastError ?? "The session failed.";
+  if (row.state === "stopped" && row.lastError && ws?.coordinator?.wanted) return row.lastError;
+  return undefined;
 }
 
 /** A line for one inbox event, in plain words. */

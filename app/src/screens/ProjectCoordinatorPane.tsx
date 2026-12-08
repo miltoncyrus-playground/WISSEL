@@ -1,0 +1,397 @@
+// A project's coordinator pane (docs/SDD-project-coordinator.md §4.3,
+// §4.5): a title line (the project's name, the status dot and its word,
+// ⋯), the chat, and one box, "Tell the board what to do". A problem (a
+// refused start, a crash waiting for its backoff) is one line under the
+// title with "Try again"; it never fills the pane.
+//
+// Everything else is today's coordinator window, moved behind ⋯: Terminal
+// (xterm and the attach line), Decisions, Log (channel and gate), Settings
+// (role, lists and decider; the daily cap; Shadow; duties; Advanced: mode
+// and host), Stop and Restart, and spend today. On a phone the pane is
+// full width and ⋯ opens as a sheet from the bottom.
+//
+// The pane reads and writes through the workstream's own /workstreams/:id
+// routes; only open and stop go through /projects/:id/coordinator.
+import { useCallback, useEffect, useState } from "react";
+import {
+  DEFAULT_DAILY_SPEND_USD,
+  fetchSession,
+  fetchWindow,
+  openProjectCoordinator,
+  paneProblem,
+  paneStatus,
+  post,
+  sendSessionMessage,
+  sessionControl,
+  sessionUp,
+  sessionUsage,
+  setCoordinatorHost,
+  setCoordinatorMode,
+  setDailyCap,
+  setPolicyLists,
+  splitList,
+  stopProjectCoordinator,
+  usesTmux,
+  type CoordinatorMode,
+  type OpenedCoordinator,
+  type PolicyLists,
+  type SessionData,
+  type SessionHost,
+  type SessionRow,
+  type WindowData,
+  type WriteResult,
+} from "../coordinator";
+import { useProjects } from "../useProjects";
+import { ConfirmDialog, DecisionsList, DutySettings, JudgmentBar, LogPanel, RoleSettings, SessionChat, ShadowSetting, TerminalTab, useCoordinatorSession } from "./CoordinatorScreen";
+
+/** What ⋯ shows: its list, or one of the parts behind it. */
+export type PaneSection = "terminal" | "decisions" | "log" | "settings";
+export type PaneMenu = "menu" | PaneSection;
+
+const SECTION_LABEL: Record<PaneSection, string> = { terminal: "Terminal", decisions: "Decisions", log: "Log", settings: "Settings" };
+
+export interface PaneActions {
+  onMenu: (menu: PaneMenu | undefined) => void;
+  onSend: (text: string) => void;
+  onTryAgain: () => void;
+  onStop: () => void;
+  onRestart: () => void;
+  onFlip: (decisionId: string) => void;
+  onRole: (projectId: string, role: string) => void;
+  onLists: (projectId: string, lists: PolicyLists) => void;
+  onCap: (usd: number) => void;
+  onDuty: (duty: string, owner: "external" | "wissel") => void;
+  onShadow: (on: boolean) => void;
+  onMode: (mode: CoordinatorMode) => void;
+  onHost: (host: SessionHost) => void;
+}
+
+/** The UTC day, as the session row's capDay has it. */
+export const utcToday = (now = new Date()) => now.toISOString().slice(0, 10);
+
+const NO_ROW = (workstreamId: string): SessionRow => ({ workstreamId, state: "stopped", spendTodayUsd: 0 });
+
+/** One project's decider and lists, with Save (the server confirms first). */
+function ListSettings({ data, onLists }: { data: WindowData; onLists: PaneActions["onLists"] }) {
+  const p = data.ws.projects[0];
+  const [decider, setDecider] = useState(p?.decider ?? "");
+  const [alone, setAlone] = useState((p?.decideAlone ?? []).join(", "));
+  const [ask, setAsk] = useState((p?.mustAsk ?? []).join(", "));
+  const [never, setNever] = useState((p?.never ?? []).join(", "));
+  if (!p) return null;
+  return (
+    <form
+      className="pc-lists"
+      aria-label="Lists and decider"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        onLists(p.projectId, { ...(decider.trim() ? { decider: decider.trim() } : {}), decideAlone: splitList(alone), mustAsk: splitList(ask), never: splitList(never) });
+      }}
+    >
+      <h2>Lists and decider</h2>
+      <label>
+        Decider <input value={decider} onChange={(e) => setDecider(e.target.value)} />
+      </label>
+      <label>
+        Decides alone <input value={alone} onChange={(e) => setAlone(e.target.value)} />
+      </label>
+      <label>
+        Must ask <input value={ask} onChange={(e) => setAsk(e.target.value)} />
+      </label>
+      <label>
+        Never <input value={never} onChange={(e) => setNever(e.target.value)} />
+      </label>
+      <button type="submit">Save</button>
+    </form>
+  );
+}
+
+/** The daily spend cap, in dollars. */
+function CapSetting({ data, onCap }: { data: WindowData; onCap: PaneActions["onCap"] }) {
+  const cap = data.ws.coordinator?.dailySpendUsd ?? DEFAULT_DAILY_SPEND_USD;
+  const [text, setText] = useState(String(cap));
+  return (
+    <form
+      className="pc-cap"
+      aria-label="Daily spend cap"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        const usd = Number(text);
+        if (Number.isFinite(usd) && usd > 0) onCap(usd);
+      }}
+    >
+      <h2>Daily spend cap</h2>
+      <label>
+        $ <input type="number" min="0.01" step="0.01" inputMode="decimal" value={text} onChange={(e) => setText(e.target.value)} aria-label="Daily cap in dollars" />
+      </label>{" "}
+      <button type="submit">Set</button>
+    </form>
+  );
+}
+
+/** Settings (§4.5): role, lists and decider; the cap; Shadow; duties; and
+ *  under Advanced, mode and host. */
+function PaneSettings({ data, session, projectName, actions }: { data: WindowData; session?: SessionData; projectName: string; actions: PaneActions }) {
+  return (
+    <div className="pc-settings">
+      <RoleSettings ws={data.ws} projectName={() => projectName} onRole={actions.onRole} />
+      <ListSettings key={JSON.stringify(data.ws.projects[0] ?? {})} data={data} onLists={actions.onLists} />
+      <CapSetting key={String(data.ws.coordinator?.dailySpendUsd)} data={data} onCap={actions.onCap} />
+      <ShadowSetting data={data} onShadow={actions.onShadow} />
+      <DutySettings data={data} onDuty={actions.onDuty} />
+      <details className="pc-advanced">
+        <summary>Advanced</summary>
+        <JudgmentBar ws={data.ws} judgment={session?.judgment} onMode={actions.onMode} onHost={actions.onHost} />
+      </details>
+    </div>
+  );
+}
+
+/**
+ * The pane, for one project coordinator's data. Pure: what it does goes
+ * through `actions`, and which part of ⋯ is open is `menu` (undefined is
+ * closed).
+ */
+export function ProjectCoordinatorPane({
+  projectName,
+  data,
+  session,
+  menu,
+  actions,
+  startError,
+  notice,
+  today = utcToday(),
+}: {
+  projectName: string;
+  data: WindowData;
+  session?: SessionData;
+  menu?: PaneMenu;
+  actions: PaneActions;
+  startError?: string;
+  notice?: string;
+  today?: string;
+}) {
+  const { ws } = data;
+  const [draft, setDraft] = useState("");
+  const row = session?.row;
+  const status = paneStatus(row, today);
+  const problem = paneProblem(ws, row, startError, today);
+  const tmux = session && usesTmux(ws, session) ? session : undefined;
+  const sections: PaneSection[] = (["terminal", "decisions", "log", "settings"] as const).filter((s) => s !== "terminal" || tmux);
+  const capUsd = ws.coordinator?.dailySpendUsd ?? DEFAULT_DAILY_SPEND_USD;
+  const shown: PaneMenu | undefined = menu === "terminal" && !tmux ? "menu" : menu;
+  return (
+    <section className="pc-pane" aria-label={`Coordinator for ${projectName}`}>
+      <header className="pc-title">
+        <h1>
+          Coordinator · <span className="pc-project">{projectName}</span>
+        </h1>
+        <span className={`pc-status pc-dot-${status.dot}`} aria-label={`Status: ${status.word}`}>
+          <span className="pc-dot" aria-hidden="true" /> {status.word}
+        </span>
+        <button type="button" className="pc-more" aria-label="More" aria-haspopup="dialog" aria-expanded={shown !== undefined} onClick={() => actions.onMenu(shown === undefined ? "menu" : undefined)}>
+          ⋯
+        </button>
+      </header>
+      {problem ? (
+        <p className="pc-problem" role="status">
+          <span className="pc-problem-text">{problem}</span>{" "}
+          <button type="button" onClick={actions.onTryAgain}>
+            Try again
+          </button>
+        </p>
+      ) : null}
+      <div className="pc-chat">
+        <SessionChat session={session ?? { row: NO_ROW(ws.id), entries: [] }} />
+      </div>
+      <form
+        className="pc-input"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          const text = draft.trim();
+          if (text) actions.onSend(text);
+          setDraft("");
+        }}
+      >
+        <input aria-label="Tell the board what to do" placeholder="Tell the board what to do…" value={draft} onChange={(e) => setDraft(e.target.value)} />
+        <button type="submit">Send</button>
+      </form>
+      {notice ? <p className="pc-notice">{notice}</p> : null}
+      {shown !== undefined ? (
+        <div className="pc-sheet" role="dialog" aria-label={shown === "menu" ? "More" : SECTION_LABEL[shown]}>
+          <div className="pc-sheet-head">
+            {shown !== "menu" ? (
+              <button type="button" onClick={() => actions.onMenu("menu")}>
+                ← Back
+              </button>
+            ) : null}
+            <strong>{shown === "menu" ? "More" : SECTION_LABEL[shown]}</strong>
+            <button type="button" className="pc-sheet-close" aria-label="Close" onClick={() => actions.onMenu(undefined)}>
+              ✕
+            </button>
+          </div>
+          {shown === "menu" ? (
+            <>
+              <ul className="pc-menu" role="menu" aria-label="More">
+                {sections.map((s) => (
+                  <li key={s} role="none">
+                    <button type="button" role="menuitem" onClick={() => actions.onMenu(s)}>
+                      {SECTION_LABEL[s]}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <div className="pc-controls" role="group" aria-label="Session">
+                <button type="button" onClick={actions.onStop} disabled={!row || row.state === "stopped"}>
+                  Stop
+                </button>
+                <button type="button" onClick={actions.onRestart}>
+                  Restart
+                </button>
+              </div>
+              <p className="pc-spend">Spend today: {sessionUsage(row ?? NO_ROW(ws.id), capUsd)}</p>
+            </>
+          ) : null}
+          {shown === "terminal" && tmux ? <TerminalTab key={ws.id} workstreamId={ws.id} row={tmux.row} attach={tmux.attach} /> : null}
+          {shown === "decisions" ? <DecisionsList decisions={data.decisions} onFlip={actions.onFlip} /> : null}
+          {shown === "log" ? <LogPanel data={data} /> : null}
+          {shown === "settings" ? <PaneSettings data={data} session={session} projectName={projectName} actions={actions} /> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/**
+ * The screen for one project's coordinator: opens it (made on the first
+ * open, started when it isn't up), then shows its pane. Try again opens it
+ * again; Stop clears `wanted`; Restart opens it, and restarts a session
+ * already up.
+ */
+export function ProjectCoordinatorScreen({ projectId }: { projectId: string }) {
+  const projects = useProjects();
+  const [workstreamId, setWorkstreamId] = useState<string | undefined>();
+  const [startError, setStartError] = useState<string | undefined>();
+  const [data, setData] = useState<WindowData | undefined>();
+  const [menu, setMenu] = useState<PaneMenu | undefined>();
+  const [error, setError] = useState<string | undefined>();
+  const [notice, setNotice] = useState<string | undefined>();
+  const [confirm, setConfirm] = useState<{ message: string; send: () => Promise<WriteResult> } | undefined>();
+  const { session, setSession, refreshJudgment } = useCoordinatorSession(workstreamId);
+
+  const takeRow = useCallback((row: SessionRow | undefined) => {
+    if (row) setSession((cur) => (cur ? { ...cur, row } : cur));
+  }, [setSession]);
+
+  const open = useCallback(async () => {
+    setError(undefined);
+    const r = await openProjectCoordinator(projectId);
+    if (r.kind !== "done") {
+      setError(r.message);
+      return;
+    }
+    const b = r.body as OpenedCoordinator;
+    setWorkstreamId(b.workstreamId);
+    setStartError(b.startError);
+    takeRow(b.row);
+    refreshJudgment(b.workstreamId);
+  }, [projectId, takeRow, refreshJudgment]);
+  useEffect(() => {
+    void open();
+  }, [open]);
+
+  const load = useCallback(() => {
+    if (workstreamId) fetchWindow(workstreamId).then(setData, (e: unknown) => setError(String(e)));
+  }, [workstreamId]);
+  useEffect(load, [load]);
+
+  const write = async (first: () => Promise<WriteResult>, confirmed?: () => Promise<WriteResult>) => {
+    setError(undefined);
+    const r = await first();
+    if (r.kind === "confirm" && confirmed) setConfirm({ message: r.message, send: confirmed });
+    else if (r.kind === "error") setError(r.message);
+    load();
+  };
+
+  if (error && !data) return <p role="alert">{error}</p>;
+  if (!workstreamId || !data) return <p>Loading…</p>;
+  const w = encodeURIComponent(workstreamId);
+  const projectName = projects.find((p) => p.id === projectId)?.name ?? data.ws.name;
+  const ws = data.ws;
+
+  const actions: PaneActions = {
+    onMenu: setMenu,
+    // When the session is up the message is a turn; otherwise it waits in
+    // the inbox and goes to the session once it is (§4.3).
+    onSend: (text) =>
+      void (async () => {
+        setError(undefined);
+        setNotice(undefined);
+        if (sessionUp(session?.row)) {
+          const r = await sendSessionMessage(workstreamId, text);
+          if (r.kind !== "error") return;
+        }
+        const q = await post("/inbox", { text, workstreamId });
+        if (q.kind === "error") setError(q.message);
+        else setNotice("Queued: it goes to the coordinator once the session is up.");
+      })(),
+    onTryAgain: () => void open(),
+    onStop: () =>
+      void (async () => {
+        const r = await stopProjectCoordinator(projectId);
+        if (r.kind === "error") setError(r.message);
+        else takeRow((r.body as { row?: SessionRow }).row);
+        setStartError(undefined);
+        load();
+      })(),
+    onRestart: () =>
+      void (async () => {
+        const wasUp = sessionUp(session?.row);
+        await open();
+        if (!wasUp) return;
+        const r = await sessionControl(workstreamId, "restart");
+        if (r.kind === "error") setError(r.message);
+        else takeRow((r.body as { row?: SessionRow }).row);
+      })(),
+    onFlip: (id) => void write(() => post(`/decisions/${encodeURIComponent(id)}/flip`)),
+    onRole: (pid, role) => void write(() => post(`/workstreams/${w}/projects/${encodeURIComponent(pid)}/role`, { role }), () => post(`/workstreams/${w}/projects/${encodeURIComponent(pid)}/role`, { role, confirm: true })),
+    onLists: (pid, lists) => void write(() => setPolicyLists(ws, pid, lists), () => setPolicyLists(ws, pid, lists, true)),
+    onCap: (usd) => void write(() => setDailyCap(workstreamId, usd)),
+    onDuty: (duty, owner) => void write(() => post(`/workstreams/${w}/duties/${duty}`, { owner }), () => post(`/workstreams/${w}/duties/${duty}`, { owner, confirm: true })),
+    onShadow: (on) => void write(() => post("/admin/shadow", { on }), () => post("/admin/shadow", { on, confirm: true })),
+    onMode: (mode) => void write(() => setCoordinatorMode(workstreamId, mode)).then(() => refreshJudgment(workstreamId)),
+    // A running session moves host, so the row and the attach line come
+    // back from the server.
+    onHost: (host) =>
+      void write(() => setCoordinatorHost(workstreamId, host)).then(() =>
+        fetchSession(workstreamId).then(
+          (s) => {
+            if (s) setSession((cur) => (cur ? { ...cur, row: s.row, judgment: s.judgment, attach: s.attach } : cur));
+          },
+          () => undefined,
+        ),
+      ),
+  };
+
+  return (
+    <>
+      <ProjectCoordinatorPane projectName={projectName} data={data} session={session} menu={menu} actions={actions} startError={startError} notice={notice} />
+      {error ? (
+        <p role="alert" className="ws-error">
+          {error}
+        </p>
+      ) : null}
+      {confirm ? (
+        <ConfirmDialog
+          message={confirm.message}
+          onConfirm={() => {
+            const send = confirm.send;
+            setConfirm(undefined);
+            void write(send);
+          }}
+          onCancel={() => setConfirm(undefined)}
+        />
+      ) : null}
+    </>
+  );
+}

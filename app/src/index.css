@@ -806,6 +806,39 @@ a.result-text:hover { text-decoration: underline; }
 .ws-term-message { margin: 0; color: var(--danger, #b00020); }
 .ws-term-screen { height: 60vh; min-height: 320px; background: #000; padding: 4px; }
 
+/* A project's coordinator pane (docs/SDD-project-coordinator.md §4.3,
+   §4.5): the title line, the chat, one box. ⋯ opens a sheet from the
+   bottom on a phone, a panel under the title line on a wider screen. */
+.pc-pane { position: relative; display: grid; grid-template-rows: auto auto 1fr auto auto; gap: 8px; width: 100%; max-width: 900px; min-height: 60vh; }
+.pc-title { display: flex; gap: 12px; align-items: center; border-bottom: 1px solid var(--rule, #ddd); padding-bottom: 6px; }
+.pc-title h1 { margin: 0; font-size: 1.15em; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-status { display: inline-flex; gap: 6px; align-items: center; color: var(--muted, #666); white-space: nowrap; }
+.pc-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; box-sizing: border-box; }
+.pc-dot-live .pc-dot { background: #1a9e55; }
+.pc-dot-starting .pc-dot, .pc-dot-paused .pc-dot { background: linear-gradient(90deg, #d4a017 50%, transparent 50%); border: 2px solid #d4a017; }
+.pc-dot-stopped .pc-dot { border: 2px solid var(--muted, #999); }
+.pc-more { background: none; border: 0; font-size: 1.3em; line-height: 1; padding: 2px 8px; cursor: pointer; }
+.pc-problem { margin: 0; display: flex; gap: 8px; align-items: baseline; color: var(--danger, #b00020); }
+.pc-problem-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-chat { overflow-y: auto; min-height: 0; }
+.pc-input { display: flex; gap: 8px; border-top: 1px solid var(--rule, #ddd); padding-top: 8px; }
+.pc-input input { flex: 1 1 auto; min-width: 0; }
+.pc-notice { margin: 0; color: var(--muted, #666); font-size: 0.9em; }
+.pc-sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 85vh; overflow-y: auto; background: var(--bg, #fff); border-top: 1px solid var(--rule, #ccc); border-radius: 12px 12px 0 0; box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.15); padding: 12px 16px; z-index: 15; display: grid; gap: 10px; }
+.pc-sheet-head { display: flex; gap: 8px; align-items: center; }
+.pc-sheet-head strong { flex: 1 1 auto; }
+.pc-sheet-close { background: none; border: 0; cursor: pointer; font-size: 1.1em; }
+.pc-menu { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.pc-menu button { width: 100%; text-align: left; background: none; border: 1px solid var(--rule, #ddd); padding: 8px 12px; cursor: pointer; font: inherit; }
+.pc-controls { display: flex; gap: 8px; }
+.pc-spend { margin: 0; color: var(--muted, #666); }
+.pc-settings, .pc-lists { display: grid; gap: 8px; }
+.pc-lists label { display: grid; gap: 2px; }
+.pc-settings h2 { font-size: 1em; margin: 8px 0 0; }
+@media (min-width: 600px) {
+  .pc-sheet { position: absolute; left: auto; right: 0; bottom: auto; top: 44px; width: min(720px, 100%); max-height: 75vh; border: 1px solid var(--rule, #ccc); border-radius: 8px; }
+}
+
 /* Embedded in the board's coordinator dock: the screen alone. */
 .shell.is-embedded { display: block; min-height: 100vh; }
 .shell.is-embedded .content { padding: 12px 16px; }
