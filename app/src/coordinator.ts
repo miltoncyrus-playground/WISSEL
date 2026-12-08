@@ -403,7 +403,30 @@ export interface OpenedCoordinator {
   workstreamId: string;
   row?: SessionRow;
   startError?: string;
+  keepAlive?: KeepAliveInfo;
 }
+
+/** The one-time setup (§4.6): the folder claude must trust, and the exact
+ *  command that opens claude there so the owner can accept its prompt. */
+export interface TrustSetup {
+  folder: string;
+  command: string;
+}
+
+/** Keep-alive as the open route reports it (§4.2): why it leaves the
+ *  session down, if it does. */
+export interface KeepAliveInfo {
+  wanted: boolean;
+  failures: number;
+  skipped?: { reason: string; text: string; trust?: TrustSetup };
+  retryAt?: string;
+  lastError?: string;
+}
+
+/** The setup card's command when claude doesn't trust the coordinator's
+ *  folder yet, else none. Claude Code has no supported way to trust a
+ *  folder without its prompt, so this is a one-time hand step. */
+export const trustSetupOf = (k: KeepAliveInfo | undefined): TrustSetup | undefined => (k?.skipped?.reason === "untrusted" ? k.skipped.trust : undefined);
 
 /** Makes the project's coordinator if needed, sets `wanted` and starts its
  *  session when it isn't up. */

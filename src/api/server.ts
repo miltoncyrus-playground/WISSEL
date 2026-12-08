@@ -2147,7 +2147,15 @@ export function createApp(
             return json(ws ? { workstreamId: ws.id, row: sessionHost.row(ws.id), keepAlive: sessionHost.keepAliveOf(ws.id) } : {});
           }
           if (seg.length === 4 && seg[3] === "open" && req.method === "POST") {
-            const { workstream } = workstreams.ensureProjectHome(project);
+            const { workstream, carriedFrom } = workstreams.ensureProjectHome(project);
+            // Migration (§4.7): the project's one single-project workstream
+            // gave this coordinator its policy, and the coordinator takes
+            // over, so that workstream's session is stopped. The workstream
+            // stays as it is, in the Workstreams list; nothing is deleted.
+            if (carriedFrom) {
+              if (workstreams.get(carriedFrom)?.coordinator?.wanted) workstreams.setWanted(carriedFrom, false);
+              if (sessionHost.row(carriedFrom).state !== "stopped") await sessionHost.stop(carriedFrom);
+            }
             workstreams.setWanted(workstream.id, true);
             // keepUp (§4.2) starts it unless it is up or starting, so a
             // second open starts nothing more, and waits out a crash

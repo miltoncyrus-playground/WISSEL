@@ -820,6 +820,11 @@ a.result-text:hover { text-decoration: underline; }
 .pc-more { background: none; border: 0; font-size: 1.3em; line-height: 1; padding: 2px 8px; cursor: pointer; }
 .pc-problem { margin: 0; display: flex; gap: 8px; align-items: baseline; color: var(--danger, #b00020); }
 .pc-problem-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-trust { border: 1px solid var(--border, #ccc); border-radius: 6px; padding: 8px 10px; }
+.pc-trust p { margin: 0 0 6px; }
+.pc-trust code { overflow-wrap: anywhere; user-select: all; }
+.pc-trust-hint { color: var(--muted, #666); font-size: 0.9em; }
+.pc-trust-actions { display: flex; gap: 8px; }
 .pc-chat { overflow-y: auto; min-height: 0; }
 .pc-input { display: flex; gap: 8px; border-top: 1px solid var(--rule, #ddd); padding-top: 8px; }
 .pc-input input { flex: 1 1 auto; min-width: 0; }

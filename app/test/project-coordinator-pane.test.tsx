@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
-import { paneProblem, paneStatus, splitList, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
+import { paneProblem, paneStatus, splitList, trustSetupOf, type SessionData, type SessionRow, type TranscriptEntry, type WindowData } from "../src/coordinator";
 import { ProjectCoordinatorPane, type PaneActions, type PaneMenu } from "../src/screens/ProjectCoordinatorPane";
 
 // docs/SDD-project-coordinator.md §4.3, §4.5, §6 (card P3): the pane is
@@ -157,6 +157,37 @@ describe("the status and the problem line", () => {
     expect(html).toContain('aria-label="Status: stopped"');
     expect(html).toContain('class="ws-chat"');
     expect(html).toContain('aria-label="Tell the board what to do"');
+  });
+});
+
+describe("first-run trust (§4.6)", () => {
+  const folder = "/home/me/.wissel/coordinator/ws1";
+  const setup = { folder, command: `cd ${folder} && claude` };
+  const untrusted = { wanted: true, failures: 0, skipped: { reason: "untrusted", text: "claude doesn't trust it", trust: setup } };
+
+  test("the open's answer gives the card only for an untrusted folder", () => {
+    expect(trustSetupOf(untrusted)).toEqual(setup);
+    expect(trustSetupOf({ wanted: true, failures: 0, skipped: { reason: "sign-in", text: "sign in" } })).toBeUndefined();
+    expect(trustSetupOf({ wanted: true, failures: 0 })).toBeUndefined();
+    expect(trustSetupOf(undefined)).toBeUndefined();
+  });
+
+  test("one card in place of the problem line: the text, the exact command, Copy and Check again; the chat and input stay", () => {
+    const html = renderToStaticMarkup(
+      <ProjectCoordinatorPane projectName="WISSEL" data={data} session={{ ...session, row: { ...row, state: "failed", lastError: "claude doesn't trust it" } }} actions={noop} startError="claude doesn't trust it" trustSetup={trustSetupOf(untrusted)} today={today} />,
+    );
+    expect(html.match(/class="pc-trust"/g)).toHaveLength(1);
+    expect(html).toContain("One-time setup:</strong> let Claude Code trust Wissel&#x27;s coordinator folder. Run <code>cd /home/me/.wissel/coordinator/ws1 &amp;&amp; claude</code> in a terminal on this host, then press Check again.");
+    expect(html).toContain('aria-label="Copy the command"');
+    expect(html.match(/>Check again</g)).toHaveLength(1);
+    expect(html).not.toContain("pc-problem");
+    expect(html).not.toContain(">Try again<");
+    expect(html).toContain('aria-label="Tell the board what to do"');
+    expect(html).toContain('class="ws-chat"');
+  });
+
+  test("a trusted folder: no card", () => {
+    expect(render()).not.toContain("pc-trust");
   });
 });
 

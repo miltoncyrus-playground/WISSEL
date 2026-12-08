@@ -10,7 +10,7 @@ import { HarnessPool } from "../src/core/harness-pool.ts";
 import { Registry } from "../src/core/registry.ts";
 import { AuthorizationLog, OWNER_PRINCIPAL_ID, withAuthorizationRecords } from "../src/services/authorization.ts";
 import { SqliteBoard } from "../src/services/board.ts";
-import { SIGN_IN_REQUIRED, type CoordinatorSessionDeps } from "../src/services/coordinator-session.ts";
+import { CoordinatorSessionStore, SIGN_IN_REQUIRED, type CoordinatorSessionDeps } from "../src/services/coordinator-session.ts";
 import { Tmux, tmuxSessionName } from "../src/services/coordinator-tmux.ts";
 import { IdentityStore } from "../src/services/identity.ts";
 import { GrantStore, requirementFor, WRITE_ROUTES } from "../src/services/permissions.ts";
@@ -162,6 +162,60 @@ describe("the routes", () => {
     }
     expect(t.workstreams.list()).toHaveLength(1);
     expect((await t.call("DELETE", "/projects/p1/coordinator")).status).toBe(405);
+  });
+
+  test("first-run trust (§4.6): an untrusted folder opens the pane with the setup card's exact command, and no owner task", async () => {
+    const t = appWith({ signIn: () => true, isTrusted: async () => false });
+    const opened = await t.call("POST", "/projects/p1/coordinator/open");
+    expect(opened.status).toBe(200);
+    const folder = join(t.dir, ".wissel", "coordinator", opened.body.workstreamId!);
+    expect(opened.body.startError).toContain("doesn't trust");
+    expect(opened.body.keepAlive).toMatchObject({ wanted: true, skipped: { reason: "untrusted", trust: { folder, command: `cd ${folder} && CLAUDE_CONFIG_DIR=${join(t.dir, "cfg")} claude` } } });
+    expect((await t.call("GET", "/projects/p1/coordinator")).body.keepAlive).toMatchObject({ skipped: { trust: { folder } } });
+    const tasks = (await (await t.app(new Request("http://x/owner-tasks"))).json()) as unknown;
+    expect(JSON.stringify(tasks)).not.toContain("Trust the coordinator workspace");
+  });
+
+  test("migration (§4.7): the first open takes the old workstream's policy and stops its session; nothing is deleted; later opens leave it", async () => {
+    const t = appWith({ signIn: () => false });
+    const sessions = new CoordinatorSessionStore(t.board.db);
+    const old = t.workstreams.create({ name: "Ready for first users", projects: [entry("p1")], coordinator: { mode: "session", host: "stream" } });
+    if (!old.ok) throw new Error(old.error);
+    const other = t.workstreams.create({ name: "Cross-repo", projects: [entry("p2"), entry("p3")], coordinator: { mode: "session", host: "stream" } });
+    if (!other.ok) throw new Error(other.error);
+    sessions.update(old.workstream.id, { state: "idle", host: "stream", sessionId: "s-old", spendTodayUsd: 1.5, spendDay: new Date().toISOString().slice(0, 10) });
+    sessions.update(other.workstream.id, { state: "idle", host: "stream", sessionId: "s-other" });
+    const before = JSON.stringify(t.workstreams.get(old.workstream.id));
+
+    const opened = await t.call("POST", "/projects/p1/coordinator/open");
+    expect(opened.status).toBe(200);
+    const home = t.workstreams.get(opened.body.workstreamId!)!;
+    expect(home.projects).toEqual([entry("p1")]);
+    // Stopped, with its conversation and spend kept.
+    expect(sessions.get(old.workstream.id)).toMatchObject({ state: "stopped", sessionId: "s-old", spendTodayUsd: 1.5 });
+    // The workstream itself as it was, still in the Workstreams list.
+    expect(JSON.stringify(t.workstreams.get(old.workstream.id))).toBe(before);
+    const listed = (await (await t.app(new Request("http://x/workstreams"))).json()) as Workstream[];
+    expect(listed.map((w) => w.name).sort()).toEqual(["Cross-repo", "Ready for first users"]);
+    expect(t.workstreams.list()).toHaveLength(3);
+    // A multi-project workstream is not touched.
+    expect(sessions.get(other.workstream.id)).toMatchObject({ state: "idle", sessionId: "s-other" });
+
+    // Only the first open migrates: the owner may start the old one again.
+    sessions.update(old.workstream.id, { state: "idle" });
+    await t.call("POST", "/projects/p1/coordinator/open");
+    expect(sessions.get(old.workstream.id)?.state).toBe("idle");
+  });
+
+  test("migration leaves a workstream without a session alone: no session row is made", async () => {
+    const t = appWith({ signIn: () => false });
+    const sessions = new CoordinatorSessionStore(t.board.db);
+    const old = t.workstreams.create({ name: "Cards only", projects: [entry("p1")] });
+    if (!old.ok) throw new Error(old.error);
+    const before = JSON.stringify(t.workstreams.get(old.workstream.id));
+    expect((await t.call("POST", "/projects/p1/coordinator/open")).status).toBe(200);
+    expect(sessions.get(old.workstream.id)).toBeUndefined();
+    expect(JSON.stringify(t.workstreams.get(old.workstream.id))).toBe(before);
   });
 
   test("with sign-in on: policy.edit on the project opens and stops; board.read only reads; another project's grant is refused", async () => {
