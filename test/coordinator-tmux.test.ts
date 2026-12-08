@@ -225,6 +225,28 @@ describe.skipIf(!HAVE_TMUX)("the tmux host", () => {
     expect(w.spawns()).toHaveLength(3);
   });
 
+  test("a wanted session's crash goes to keep-alive (docs/SDD-project-coordinator.md §4.2): no host retry, never failed; the tick after the wait resumes it", async () => {
+    const w = world({ spawns: [{ turns: [{ crash: true }] }, {}] });
+    w.workstreams.setWanted(w.ws.id, true);
+    const host = hostFor(w, { keepAliveBackoffMs: [400] });
+    await host.start(w.ws.id);
+    const sessionId = host.row(w.ws.id).sessionId!;
+    await waitFor(() => host.keepAliveOf(w.ws.id).failures === 1, 15_000, "the crash");
+    expect(host.row(w.ws.id)).toMatchObject({ state: "starting", lastError: expect.stringContaining("crashing on turn 1") });
+    expect(host.keepAliveOf(w.ws.id).retryAt).toBeDefined();
+    // The host's own 50 ms retry doesn't run, nor does a tick before the wait.
+    await host.tick();
+    await Bun.sleep(150);
+    expect(w.spawns()).toHaveLength(1);
+    await Bun.sleep(300);
+    await host.tick();
+    await waitFor(() => w.spawns().length === 2, 10_000, "the restart");
+    expect(w.spawns()[1]!.argv!.slice(0, 2)).toEqual(["--resume", sessionId]);
+    await waitFor(() => host.row(w.ws.id).state === "live", 10_000, "live");
+    expect(host.keepAliveOf(w.ws.id)).toEqual({ wanted: true, failures: 0 });
+    expect(w.ownerTasks.list("open").map((t) => t.title)).not.toContain("The coordinator session for Checkout flow keeps crashing");
+  });
+
   test("an untrusted workspace stops it with the trust owner task", async () => {
     const w = world({ untrusted: true });
     const host = hostFor(w);
