@@ -2075,6 +2075,9 @@ export function createApp(
         if (seg.length === 4 && seg[2] === "session" && (seg[3] === "start" || seg[3] === "stop" || seg[3] === "restart") && req.method === "POST") {
           if (!sessionHost) return notFound();
           if (seg[3] === "stop") {
+            // A project's coordinator stays stopped: Stop clears wanted, so
+            // keep-alive leaves it (docs/SDD-project-coordinator.md §4.2).
+            if (ws.coordinator?.wanted) workstreams.setWanted(ws.id, false);
             await sessionHost.stop(ws.id);
             return json({ row: sessionHost.row(ws.id) });
           }
@@ -2141,24 +2144,25 @@ export function createApp(
           if (!project) return notFound();
           if (seg.length === 3 && req.method === "GET") {
             const ws = workstreams.projectHomeOf(project.id);
-            return json(ws ? { workstreamId: ws.id, row: sessionHost.row(ws.id) } : {});
+            return json(ws ? { workstreamId: ws.id, row: sessionHost.row(ws.id), keepAlive: sessionHost.keepAliveOf(ws.id) } : {});
           }
           if (seg.length === 4 && seg[3] === "open" && req.method === "POST") {
             const { workstream } = workstreams.ensureProjectHome(project);
             workstreams.setWanted(workstream.id, true);
-            // start() is a no-op when the session is up, and joins one
-            // already starting, so a second open starts nothing more. A
-            // refusal (sign-in off, untrusted, no harness) still opens the
-            // pane: it shows why.
-            const started = await sessionHost.start(workstream.id);
-            return json({ workstreamId: workstream.id, row: sessionHost.row(workstream.id), ...(started.ok ? {} : { startError: started.error }) });
+            // keepUp (§4.2) starts it unless it is up or starting, so a
+            // second open starts nothing more, and waits out a crash
+            // backoff. A refusal (sign-in off, untrusted, no harness, the
+            // cap) still opens the pane: keepAlive says why.
+            const started = await sessionHost.keepUp(workstream.id);
+            return json({ workstreamId: workstream.id, row: sessionHost.row(workstream.id), keepAlive: sessionHost.keepAliveOf(workstream.id), ...(started.ok ? {} : { startError: started.error }) });
           }
           if (seg.length === 4 && seg[3] === "stop" && req.method === "POST") {
             const ws = workstreams.projectHomeOf(project.id);
             if (!ws) return json({});
+            // wanted first, so the tick doesn't start it again meanwhile.
             workstreams.setWanted(ws.id, false);
             await sessionHost.stop(ws.id);
-            return json({ workstreamId: ws.id, row: sessionHost.row(ws.id) });
+            return json({ workstreamId: ws.id, row: sessionHost.row(ws.id), keepAlive: sessionHost.keepAliveOf(ws.id) });
           }
           return json({ error: "use GET /projects/:id/coordinator, or POST .../open or .../stop" }, 405);
         }
