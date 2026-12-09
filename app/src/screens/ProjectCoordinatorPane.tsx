@@ -71,7 +71,7 @@ import { ChatLine, ConfirmDialog, DecisionsList, DutySettings, JudgmentBar, LogP
 export type PaneSection = "terminal" | "decisions" | "log" | "settings";
 export type PaneMenu = "menu" | PaneSection;
 
-const SECTION_LABEL: Record<PaneSection, string> = { terminal: "Terminal", decisions: "Decisions", log: "Log", settings: "Settings" };
+const SECTION_LABEL: Record<PaneSection, string> = { terminal: "Claude coordinator session", decisions: "Decisions", log: "Log", settings: "Settings" };
 
 export interface PaneActions {
   onMenu: (menu: PaneMenu | undefined) => void;

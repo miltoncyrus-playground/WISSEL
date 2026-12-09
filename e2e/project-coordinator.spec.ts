@@ -169,7 +169,7 @@ test.describe("Project coordinator", () => {
 
     // ⋯ → Terminal: the stand-in's screen, connected.
     await pane.getByRole("button", { name: "More" }).click();
-    await pane.getByRole("menuitem", { name: "Terminal" }).click();
+    await pane.getByRole("menuitem", { name: "Claude coordinator session" }).click();
     const term = pane.getByRole("group", { name: "Terminal", exact: true });
     await expect(term.getByText("Connected", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(screenOf(term)).toContainText("Understood: I will hold the export until CI is green.");

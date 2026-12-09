@@ -553,8 +553,9 @@ row, transcript, decisions, inbox and `/workstreams/:id/...` routes.
   `wanted` and stops it. Decision cards cover judgment until you open it
   again.
 - **The pane:** a title line (the project, the status dot, ⋯), the chat
-  and one box, "Tell the board what to do". ⋯ holds Terminal, Decisions,
-  Log, Settings, Stop and Restart, and spend today.
+  and one box, "Tell the board what to do". ⋯ holds Claude coordinator
+  session (the live session in a browser terminal), Decisions, Log,
+  Settings, Stop and Restart, and spend today.
 
 **Its policy.** When the project already has exactly one workstream
 with only that project, the coordinator takes that workstream's role,
