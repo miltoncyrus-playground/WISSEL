@@ -72,7 +72,7 @@ describe("⋯ holds the rest", () => {
     expect(html).toMatch(/aria-expanded="true"/);
     expect(html).toContain('class="pc-sheet" role="dialog" aria-label="More"');
     const items = [...html.matchAll(/role="menuitem">([^<]+)</g)].map((m) => m[1]);
-    expect(items).toEqual(["Terminal", "Decisions", "Log", "Settings"]);
+    expect(items).toEqual(["Claude coordinator session", "Decisions", "Log", "Settings"]);
     expect(html).toContain(">Stop</button>");
     expect(html).toContain(">Restart</button>");
     expect(html).toContain("Spend today: $1.25 of $5.00 today");
