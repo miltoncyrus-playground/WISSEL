@@ -154,6 +154,7 @@ import { harnessLimitTask, type HarnessLimitEvent } from "../core/harness-limit.
 import { describeProposal } from "../services/proposal.ts";
 import { coordinatorHostOf, workstreamPolicyChanges } from "../services/workstreams.ts";
 import { authMode, IdentityStore } from "../services/identity.ts";
+import { requestGuard } from "./request-guard.ts";
 import { callerOf, principalOf, withIdentityRoutes, withSignIn } from "./sign-in.ts";
 import { wasPermitted, withPermissions } from "./permission-door.ts";
 import { GrantStore } from "../services/permissions.ts";
@@ -3925,10 +3926,19 @@ if (import.meta.main) {
       return task ? `${out.held.length} held, ${out.running.length} still running; an owner task lists them` : undefined;
     }), { grants, placeOf }), authorizationLog, { principalFor, policy, onCardCreated: (id, principalId) => board.attribute(id, principalId) }), { mode: signInMode, identity, secure: (process.env.WISSEL_PUBLIC_URL ?? "").startsWith("https://") });
 
+  // In front of everything, the terminal socket included: refuses other
+  // sites' requests, which single-owner mode would take as the owner's.
+  const guard = requestGuard({
+    bindHostname: bind.hostname,
+    ...(process.env.WISSEL_PUBLIC_URL ? { publicUrl: process.env.WISSEL_PUBLIC_URL } : {}),
+  });
+
   Bun.serve<TerminalSocketData>({
     port,
     hostname: bind.hostname,
     fetch: (req, server) => {
+      const refused = guard(req);
+      if (refused) return refused;
       const t = terminals.handle(req, server);
       if (t === "upgraded") return undefined;
       return t ?? stack(req);
