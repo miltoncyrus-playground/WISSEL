@@ -20,7 +20,7 @@ agents:
     outputs: [task-card]
     trustLevel: low
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.15 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.12 }
 
   - id: planner
     name: Planner
@@ -44,7 +44,7 @@ agents:
     outputs: [subtask-cards, acceptance-criteria]
     trustLevel: low
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.20 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.16 }
     # Same mechanism as reviewer's own outputContractFormat below —
     # declaring this is what makes a run's final message get parsed by
     # parseSubtaskPlan (src/executors/parse-subtask-plan.ts) instead of
@@ -114,7 +114,7 @@ agents:
     outputs: [decision]
     trustLevel: low
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.25 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.20 }
     # Same mechanism as the reviewer's review-verdict: the final message
     # is parsed by parseDecision (src/services/decisions.ts) and checked
     # against the card's decision:<kind> label. The decider only
@@ -144,7 +144,7 @@ agents:
     outputs: [review-comments, approval-decision]
     trustLevel: medium
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.30 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.24 }
     # This isn't just documentation of the shape below — declaring
     # outputContract is what makes a run's final message get parsed by
     # parseReviewVerdict (src/executors/parse-review-verdict.ts) instead
@@ -256,7 +256,7 @@ agents:
     outputs: [review-comments, approval-decision]
     trustLevel: medium
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.30 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.24 }
     # A separate agent id from `reviewer` on purpose — not an oversight,
     # not an accidental duplicate. outputContractFormat is a static,
     # per-agent field (see AgentDef.outputContractFormat,
@@ -355,7 +355,7 @@ agents:
     outputs: [mcp-tool-result]
     trustLevel: medium
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.25 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.20 }
     # Points at the eval's own test-local McpServerPool fixture
     # (eval/pipeline-mcp-integration.eval.ts), not a real registered
     # entry in mcp-servers.yaml — see that eval's own doc comment for why
@@ -410,7 +410,7 @@ agents:
     outputs: [news-stories]
     trustLevel: medium
     toolAccess: [web]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 2.00 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 1.60 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your job: find the most important AI news of the last 7 days
@@ -488,7 +488,7 @@ agents:
     outputs: [news-stories]
     trustLevel: medium
     toolAccess: [web]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 2.00 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 1.60 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your job: find the most important general news headlines and hand
@@ -587,7 +587,7 @@ agents:
     outputs: [explained-stories]
     trustLevel: medium
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.50 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.40 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your input is the `stories` list handed off by the gather step
@@ -640,7 +640,7 @@ agents:
     outputs: [explained-stories]
     trustLevel: medium
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.50 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.40 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your input is the `stories` list handed off by the gather step
@@ -691,7 +691,7 @@ agents:
     outputs: [podcast-script, quick-read]
     trustLevel: medium
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.50 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.40 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your input is the explained `stories` list handed off by the
@@ -796,7 +796,7 @@ agents:
     outputs: [explained-stories]
     trustLevel: medium
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.75 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.60 }
     outputContractFormat: pipeline-handoff
     outputContract: |
       Your input is a digest of what Milton did with wissel (his agent
@@ -872,7 +872,7 @@ agents:
     outputs: [context-doc]
     trustLevel: low
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.75 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.60 }
 
   - id: memory-curator
     name: Memory curator
@@ -886,7 +886,7 @@ agents:
     outputs: [memory-entries]
     trustLevel: low
     toolAccess: [read]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.25 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.20 }
     # Declaring `outputs: [memory-entries]` above is what makes
     # finishResult (src/core/orchestrator.ts) write this agent's raw
     # `result.summary` to memory/lessons.md, wholesale, replacing
@@ -1028,7 +1028,7 @@ agents:
     outputs: [chat-reply, board-actions]
     trustLevel: low
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.25 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.20 }
     outputContract: |
       Your job: answer Milton in the Ask chat of wissel, his agent board,
       and turn what he asks for into board actions.
@@ -1195,7 +1195,7 @@ agents:
     # as before, this only removes the click for an already-clean pass.
     autoMerge: true
     toolAccess: [read, write, bash]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 1.50 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 1.20 }
     # verificationContract — see AgentDef.verificationContract and
     # WriteExecutor's matching --allowedTools grant
     # (src/executors/write.ts). Only takes effect together with that
@@ -1244,7 +1244,7 @@ agents:
     outputs: [diff]
     trustLevel: high
     toolAccess: [read, write, bash]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.88 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.70 }
     # Same tool steering as implementer's (docs/SDD-write-tier-sandbox.md);
     # {{verification.commands}} is the project's check commands, see the
     # implementer's comment above.
@@ -1271,7 +1271,7 @@ agents:
     outputs: [merged-branch]
     trustLevel: high
     toolAccess: [read, write, bash]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.63 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.50 }
     # Same tool steering as implementer's (docs/SDD-write-tier-sandbox.md);
     # {{verification.commands}} is the project's check commands, see the
     # implementer's comment above.
@@ -1296,7 +1296,7 @@ agents:
     outputs: [commit-message]
     trustLevel: low
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.10 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.08 }
 
   - id: pr-description-writer
     name: PR description writer
@@ -1310,7 +1310,7 @@ agents:
     outputs: [pr-description]
     trustLevel: low
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.20 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.16 }
 
   - id: changelog-writer
     name: Changelog writer
@@ -1324,7 +1324,7 @@ agents:
     outputs: [changelog-entry]
     trustLevel: low
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.30 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.24 }
 
   - id: quick-answer
     name: Quick answer
@@ -1338,7 +1338,7 @@ agents:
     outputs: [answer]
     trustLevel: low
     toolAccess: []
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.10 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.08 }
 
   - id: lint-fixer
     name: Lint fixer
@@ -1352,7 +1352,7 @@ agents:
     outputs: [diff]
     trustLevel: medium
     toolAccess: [read, write, bash]
-    costProfile: { model: claude-fable-5-1, estUsdPerTask: 0.25 }
+    costProfile: { model: claude-fable-5-2, estUsdPerTask: 0.20 }
     # Same tool steering as implementer's (docs/SDD-write-tier-sandbox.md);
     # {{verification.commands}} is the project's check commands, see the
     # implementer's comment above.

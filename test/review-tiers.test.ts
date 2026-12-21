@@ -30,7 +30,7 @@ const twoReviewers: ReviewPolicy = {
     { id: "risky", when: "label:auth", reviewers: [{ model: "other-than-coder", mode: "adversarial" }, { model: "claude-sonnet-5-5", mode: "standard" }], maxRounds: 1 },
     { id: "light", when: "always", reviewers: [{ model: "other-than-coder", mode: "standard" }] },
   ],
-  otherModels: ["claude-fable-5-1", "claude-opus-5-5"],
+  otherModels: ["claude-fable-5-2", "claude-opus-5-5"],
 };
 const ctx = (policy?: ReviewPolicy, extra: Partial<MergeContext> = {}): MergeContext => ({ runner: noRunner, reviewPolicyFor: async () => ({ policy }), ...extra });
 
@@ -62,7 +62,7 @@ describe("tiers", () => {
   });
 
   test("other-than-coder takes the first other model, and says so when there is none", () => {
-    expect(reviewerModel({ model: "other-than-coder", mode: "standard" }, "claude-fable-5-1", ["claude-fable-5-1", "claude-opus-5-5"])).toEqual({ model: "claude-opus-5-5" });
+    expect(reviewerModel({ model: "other-than-coder", mode: "standard" }, "claude-fable-5-2", ["claude-fable-5-2", "claude-opus-5-5"])).toEqual({ model: "claude-opus-5-5" });
     expect(reviewerModel({ model: "claude-sonnet-5-5", mode: "standard" }, "claude-sonnet-5-5", [])).toEqual({ model: "claude-sonnet-5-5" });
     expect(reviewerModel({ model: "other-than-coder", mode: "standard" }, "m", undefined).note).toContain("names no otherModels");
     expect(reviewerModel({ model: "other-than-coder", mode: "standard" }, "m", ["m"]).note).toContain("every model in otherModels");
@@ -70,7 +70,7 @@ describe("tiers", () => {
 
   test("settings: tiers, carryForward, keepPass and otherModels are checked", () => {
     const ok = validateProjectSettings({ reviewPolicy: { ...twoReviewers, carryForward: "card", keepPass: ["text", "text"] } });
-    expect(ok).toMatchObject({ ok: true, patch: { reviewPolicy: { carryForward: "card", keepPass: ["text"], otherModels: ["claude-fable-5-1", "claude-opus-5-5"] } } });
+    expect(ok).toMatchObject({ ok: true, patch: { reviewPolicy: { carryForward: "card", keepPass: ["text"], otherModels: ["claude-fable-5-2", "claude-opus-5-5"] } } });
     expect((ok as { patch: { reviewPolicy: ReviewPolicy } }).patch.reviewPolicy.tiers).toHaveLength(2);
     for (const bad of [
       { tiers: [{ id: "A", reviewers: [{ model: "x" }] }] },
@@ -103,7 +103,7 @@ describe("a tier's reviewers", () => {
     expect(reviews).toHaveLength(2);
     const [a, b] = reviews;
     expect(a!.title).toBe("Review 1/2: Add login");
-    expect(a!.model).toBe("claude-opus-5-5"); // the coder runs on claude-fable-5-1
+    expect(a!.model).toBe("claude-opus-5-5"); // the coder runs on claude-fable-5-2
     expect(a!.body).toContain(ADVERSARIAL_BRIEF);
     expect(a!.body).toContain("reviewer 1 of 2");
     expect(b!.model).toBe("claude-sonnet-5-5");
