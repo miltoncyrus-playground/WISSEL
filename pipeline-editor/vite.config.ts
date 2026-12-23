@@ -1,6 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+// changeOrigin: false keeps the page's Host, which the board compares with
+// Origin on writes (src/api/request-guard.ts).
+const api = { target: "http://localhost:8787", changeOrigin: false };
+
 // Since card B2 (docs/SDD-ui-cleanup.md §4.2) the editor is mounted
 // inside the board shell, not served as its own page: board.html does
 // `import("/pipelines/edit/pipeline-editor.js")` and calls its
@@ -33,9 +37,9 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/agents": "http://localhost:8787",
-      "/pipelines": "http://localhost:8787",
-      "/board": "http://localhost:8787",
+      "/agents": api,
+      "/pipelines": api,
+      "/board": api,
     },
   },
 });

@@ -10,7 +10,9 @@ import react from "@vitejs/plugin-react";
 // hashed, so the server can cache them hard and only index.html needs
 // revalidating. The dev proxy makes `bun run dev` at the repo root
 // (:8787) the API backend.
-const api = "http://localhost:8787";
+// changeOrigin: false keeps the page's Host, which the board compares with
+// Origin on writes (src/api/request-guard.ts).
+const api = { target: "http://localhost:8787", changeOrigin: false };
 
 /** Query that marks an import of one of the board's plain browser
  *  scripts (src/api/public/*.js). */
