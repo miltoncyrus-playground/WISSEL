@@ -46,18 +46,18 @@ test("MODEL_RANK codex-cli keeps `codex debug models` priority order", () => {
   expect(MODEL_RANK["codex-cli"]).toEqual(CODEX_CLI_STATIC_MODELS);
 });
 
-test("bestModelFor picks claude-fable-5-1 from the full claude-cli list", () => {
-  expect(bestModelFor("claude-cli", CLAUDE_CLI_STATIC_MODELS)).toBe("claude-fable-5-1");
+test("bestModelFor picks claude-fable-5-2 from the full claude-cli list", () => {
+  expect(bestModelFor("claude-cli", CLAUDE_CLI_STATIC_MODELS)).toBe("claude-fable-5-2");
 });
 
 test("bestModelFor picks fable over opus regardless of input order", () => {
   expect(bestModelFor("claude-cli", ["claude-opus-5-5", "claude-fable-5"])).toBe("claude-fable-5");
 });
 
-test("bestModelFor skips unavailable ids: opus-5-5 when no fable is available", () => {
+test("bestModelFor skips unavailable ids: opus-5-6 when no fable is available", () => {
   const noFable = CLAUDE_CLI_STATIC_MODELS.filter((id) => !id.startsWith("claude-fable"));
-  expect(bestModelFor("claude-cli", noFable)).toBe("claude-opus-5-5");
-  expect(bestModelFor("anthropic-api", noFable)).toBe("claude-opus-5-5");
+  expect(bestModelFor("claude-cli", noFable)).toBe("claude-opus-5-6");
+  expect(bestModelFor("anthropic-api", noFable)).toBe("claude-opus-5-6");
 });
 
 test("bestModelFor ranks haiku-5-5 over haiku-4-5", () => {
