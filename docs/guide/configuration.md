@@ -125,7 +125,16 @@ could change a setting could open the board or turn sign-in off.
 | `WISSEL_ALLOW_OPEN_BIND` | off | Allow a non-loopback `WISSEL_BIND` without sign-in: start-up warns and raises an owner task. Not needed with `WISSEL_AUTH=tokens`. |
 | `WISSEL_PORT` | 8787 | HTTP port. |
 | `WISSEL_AUTH` | off (single owner) | `tokens` turns sign-in on: every request but health, version and the sign-in page needs a session or an API token (see [Sign-in and permissions](sign-in-and-permissions.md)). |
-| `WISSEL_PUBLIC_URL` | `http://localhost:<port>` | The board's address as people reach it: the base of the bootstrap link, and `https://` makes the session cookie `Secure`. |
+| `WISSEL_PUBLIC_URL` | `http://localhost:<port>` | The board's address as people reach it: the base of the bootstrap link, and `https://` makes the session cookie `Secure`. Required behind a proxy or a custom domain (see below). |
+
+The board refuses requests from other websites, with or without sign-in:
+
+- The `Host` header must be `localhost`, an IP address, this machine's
+  name (also with `.local`), `WISSEL_BIND`, or the host of
+  `WISSEL_PUBLIC_URL`. Any other name gets 403.
+- A write that carries an `Origin` must come from the board's own address.
+- A write with a body must be `Content-Type: application/json` (`/voice`
+  takes multipart, the sign-in form is form-encoded). Anything else gets 415.
 
 #### Protections
 
